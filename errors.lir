@@ -1205,6 +1205,10 @@ Make sure it is in the 10kHz-2GHz range.
 [2693]The API function sdrplay_api_ReleaseDevice() failed.
 [2694]The API function sdrplay_api_UnlockDeviceApi() failed.
 [2695]The API function sdrplay_api_Close() failed.
+[2697]No usable samples from the SDRplay receiver, and restarting
+the stream did not help. Check the USB connection and restart the
+SDRplay service (Linux: sudo systemctl restart sdrplay), then
+start Linrad again.
 [3001]Error reported by check cw.
 Read file dmp for details.
 [3002]

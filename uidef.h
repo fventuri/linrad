@@ -713,6 +713,7 @@ void lir_init_event(int no);
 void lir_close_event(int no);
 void lir_set_event(int no);
 void lir_await_event(int no);
+int lir_await_event_timeout(int no, int ms);
 void wse_setup(void);
 void si570_rx_setup(void);
 void si570_tx_setup(void);

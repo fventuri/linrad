@@ -550,6 +550,10 @@ frequency_readout();
 }
 
 
+// Text and position of the frequency readout drawn last.
+static char readout_text[80];
+static int readout_x=-1, readout_y=-1;
+
 void frequency_readout(void)
 {
 char s[80];
@@ -604,13 +608,21 @@ ib=freq_readout_x2;
 n=(ib-ia)/text_width;
 if(n >= k)
   {
-  if(hwfreq != old_hwfreq)
-    {
-    lir_fillbox(ia-1,freq_readout_y1,ib-ia+2,text_height+1,0);
-    }
   if(j > n)j=n;
   s[j]=0;
   ia+=text_width*(n-j)/2;
+// Erase the box when the text or its position changed. A text of another
+// length is centred elsewhere and does not cover the old one. (Comparing
+// hwfreq with old_hwfreq does not work here: old_hwfreq=hwfreq above.)
+  if(strcmp(s,readout_text) != 0 || ia != readout_x ||
+                                       freq_readout_y1 != readout_y)
+    {
+    lir_fillbox(freq_readout_x1-1,freq_readout_y1,
+                                 ib-freq_readout_x1+2,text_height+1,0);
+    strcpy(readout_text,s);
+    readout_x=ia;
+    readout_y=freq_readout_y1;
+    }
   lir_pixwrite(ia,freq_readout_y1+2, s);
   }
 }
@@ -3167,6 +3179,7 @@ void redraw_wg_waterfall(void)
 {
 int k;
 int jw, color, i, ix, iy,iymax;
+redraw_start:;
 make_wg_waterf_cfac();
 iy=wg_waterf_y;
 iymax=wg_waterf_y+wg_waterf_lines-wg_waterf_yinc;
@@ -3211,6 +3224,9 @@ while(iy < iymax)
         if(thread_command_flag[THREAD_SCREEN]==THRFLAG_KILL)return;
         }
       thread_status_flag[THREAD_SCREEN]=THRFLAG_ACTIVE;
+// The main thread may have rebuilt the graph during the pause: start the
+// redraw again with the new layout instead of going on with old values.
+      goto redraw_start;
       }  
     else
       {
@@ -3219,7 +3235,9 @@ while(iy < iymax)
     }
   }  
 i=0;
-while(wg_waterf_times[i].line < local_wg_yborder-2*text_height)
+// Stop at the end of the array: unused entries are not always below the graph.
+while(i < max_wg_waterf_times &&
+      wg_waterf_times[i].line < local_wg_yborder-2*text_height)
   {
   lir_pixwrite(wg.xleft+2, wg_waterf_times[i].line,wg_waterf_times[i].text);
   i++;
@@ -3232,6 +3250,7 @@ void redraw_bg_waterfall(void)
 {
 int k;
 int jw, color, i, ix, iy, iymax;
+redraw_start:;
 make_bg_waterf_cfac();
 iy=bg_waterf_y;
 iymax=bg_waterf_y+bg_waterf_lines-bg_waterf_yinc;
@@ -3275,6 +3294,9 @@ while(iy < iymax)
         if(thread_command_flag[THREAD_SCREEN]==THRFLAG_KILL)return;
         }
       thread_status_flag[THREAD_SCREEN]=THRFLAG_ACTIVE;
+// The main thread may have rebuilt the graph during the pause: start the
+// redraw again with the new layout instead of going on with old values.
+      goto redraw_start;
       }  
     else
       {
@@ -3283,7 +3305,9 @@ while(iy < iymax)
     }
   }  
 i=0;
-while(bg_waterf_times[i].line < local_bg_yborder-2*text_height)
+// Stop at the end of the array: unused entries are not always below the graph.
+while(i < max_bg_waterf_times &&
+      bg_waterf_times[i].line < local_bg_yborder-2*text_height)
   {
   lir_pixwrite(bg.xleft+2, bg_waterf_times[i].line,bg_waterf_times[i].text);
   i++;
@@ -4509,15 +4533,18 @@ while(thread_command_flag[THREAD_SCREEN]==THRFLAG_ACTIVE)
   thread_status_flag[THREAD_SCREEN]=THRFLAG_ACTIVE;
   lir_refresh_screen();
   }
-if(thread_command_flag[THREAD_SCREEN]==THRFLAG_IDLE)
+// Read the command once. Reading it again after the wait loop could
+// see a new IDLE from pause_thread() and end the thread (lir error 884321).
+if(!kill_all_flag)
   {
-  thread_status_flag[THREAD_SCREEN]=THRFLAG_IDLE;
-  while(thread_command_flag[THREAD_SCREEN] == THRFLAG_IDLE)
+  int command;
+  while((command=thread_command_flag[THREAD_SCREEN]) == THRFLAG_IDLE)
     {
+    thread_status_flag[THREAD_SCREEN]=THRFLAG_IDLE;
     lir_sleep(3000);
+    if(kill_all_flag) goto screen_exit;
     }
-  if(kill_all_flag) goto screen_exit;
-  if(thread_command_flag[THREAD_SCREEN] == THRFLAG_ACTIVE)goto restart;
+  if(command == THRFLAG_ACTIVE)goto restart;
   }  
 screen_exit:;
 thread_status_flag[THREAD_SCREEN]=THRFLAG_RETURNED;

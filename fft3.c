@@ -43,7 +43,6 @@ while(!kill_all_flag &&
          thread_command_flag[THREAD_FFT3]==THRFLAG_ACTIVE)
   {
 // *******************************************************
-wait:;
   if(kill_all_flag || 
      thread_command_flag[THREAD_FFT3] == THRFLAG_KILL)goto kill;
   thread_status_flag[THREAD_FFT3]=THRFLAG_SEM_WAIT;
@@ -51,13 +50,20 @@ wait:;
   lir_await_event(EVENT_FFT3);
   thread_status_flag[THREAD_FFT3]=THRFLAG_ACTIVE;
   lir_sched_yield();
-  while(((timf3_pa-timf3_px+timf3_size)&timf3_mask) >= twice_rxchan*fft3_size &&
+// Stop also when the command is not THRFLAG_ACTIVE, as the loop in do_mix2()
+// does: make_fft3_all() then returns at once without using the data, and this
+// loop ran without end while the baseband reset waited for THRFLAG_IDLE.
+  while(thread_command_flag[THREAD_FFT3] == THRFLAG_ACTIVE &&
+        ((timf3_pa-timf3_px+timf3_size)&timf3_mask) >= twice_rxchan*fft3_size &&
           ((fft3_pa-fft3_px+fft3_totsiz)&fft3_mask) < fft3_totsiz-2*fft3_block)
     {
     if(mix1_selfreq[0] != old_mix1_selfreq)
       {
       lir_sleep(3000);
-      goto wait;;
+// Leave through the loop condition, which checks the command. "goto wait"
+// went back to wait for EVENT_FFT3 without seeing an IDLE from the baseband
+// reset, and the reset (wcw.c) then waited for this thread for ever.
+      break;
       }
     if(kill_all_flag ||
        thread_command_flag[THREAD_FFT3] == THRFLAG_KILL)goto kill;
@@ -78,7 +84,10 @@ kill:;
 thread_status_flag[THREAD_FFT3]=THRFLAG_RETURNED;
 while(!kill_all_flag)
   {
-  if(thread_command_flag[THREAD_FFT3] == THRFLAG_KILL)return;
+// linrad_thread_stop_and_join() writes THRFLAG_NOT_ACTIVE once it sees
+// THRFLAG_RETURNED, maybe before this check.
+  if(thread_command_flag[THREAD_FFT3] == THRFLAG_KILL ||
+     thread_command_flag[THREAD_FFT3] == THRFLAG_NOT_ACTIVE)return;
   lir_sleep(1000);
   }
 }

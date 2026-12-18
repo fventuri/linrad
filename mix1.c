@@ -70,8 +70,12 @@ if(mix1_selfreq[ss] != old_mix1_selfreq)
 while(thread_status_flag[THREAD_MIX2] != THRFLAG_SEM_WAIT || 
       thread_status_flag[THREAD_FFT3] != THRFLAG_SEM_WAIT)
       {
+      if(kill_all_flag ||
+         thread_command_flag[THREAD_NARROWBAND_DSP] == THRFLAG_KILL)return;
       lir_sleep(10000);
       }
+    if(kill_all_flag ||
+       thread_command_flag[THREAD_NARROWBAND_DSP] == THRFLAG_KILL)return;
 // Clear pointers
     timf3_pa=0;
     timf3_px=0;

@@ -630,6 +630,42 @@ lir_set_event(EVENT_PORTAUDIO_TXAD_READY);
 return paContinue;
 }
 
+// Baseband owns daout; the PortAudio callback runs outside RX_OUTPUT.
+// Count before checking the gate, so a writer either waits for the reader
+// or the reader observes the closed gate and never touches baseband data.
+static volatile int32_t rxda_memory_blocked = 1;
+static volatile int32_t rxda_memory_readers = 0;
+
+static void rxda_reader_count(int32_t step)
+{
+int32_t old;
+do {
+  old=rxda_memory_readers;
+  } while(lir_interlocked_compare_exchange(&rxda_memory_readers,
+                                         old,old+step) != old);
+}
+
+void pa_rxda_block(void)
+{
+double deadline;
+lir_interlocked_compare_exchange(&rxda_memory_blocked,0,1);
+deadline=lir_monotonic_time()+2.;
+while(rxda_memory_readers != 0)
+  {
+  if(lir_monotonic_time() >= deadline)
+    {
+    if(rxda_memory_readers == 0)break;
+    lir_fatal_error(2699);
+    }
+  lir_sleep(1000);
+  }
+}
+
+void pa_rxda_unblock(void)
+{
+lir_interlocked_compare_exchange(&rxda_memory_blocked,1,0);
+}
+
 extern int rxdaCallback( const void *inputBuffer, void *outputBuffer,
                          unsigned long framesToProcess,
                          const PaStreamCallbackTimeInfo* timeInfo,
@@ -660,6 +696,15 @@ if(snd[RXDA].block_frames != (int)framesToProcess)
   {
   snd[RXDA].open_flag=CALLBACK_ERROR;
   return paAbort;
+  }
+// Startup/format checks above do not use baseband memory and keep their
+// original handshake even while the buffer gate is closed.
+rxda_reader_count(1);
+if(rxda_memory_blocked)
+  {
+  rxda_reader_count(-1);
+  memset(outputBuffer,0,snd[RXDA].block_bytes);
+  return paContinue;
   }
 if(thread_command_flag[THREAD_RX_OUTPUT]==THRFLAG_IDLE ||
            thread_status_flag[THREAD_RX_OUTPUT]==THRFLAG_IDLE)goto idle;
@@ -692,6 +737,7 @@ else
 idle:;  
   memset(outputBuffer, 0, snd[RXDA].block_bytes);
   }
+rxda_reader_count(-1);
 return paContinue;
 }
 

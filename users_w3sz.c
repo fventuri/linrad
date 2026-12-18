@@ -75,7 +75,7 @@ float freqpre;
 char ft[80]="";
 char zro[80]="";
 char zr1[80]="";
-char ffin[11]=""; 
+char ffin[12]=""; 
 char zrocpy[80]="";
  
 float freq;
@@ -213,7 +213,7 @@ float freqpre;
 char ft[80]="";
 char zro[80]="";
 char zr1[80]="";
-char ffin[11]=""; 
+char ffin[12]=""; 
 char zrocpy[80]="";
  
 float freq;

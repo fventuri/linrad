@@ -866,11 +866,14 @@ while(i > 1)
 vg_xpix_per_decade=(float)(vg_last_xpixel-vg_first_xpixel)/
                      log10(vg.maxtau/vg.mintau);
 i=9;
-while(i >= 0)
+while(i > 0)
   {
   vg_decimal_xpixel[i]=(int)((float)(vg_xpix_per_decade)*(1.F-log10((double)i))+0.5F);
   i--;
   }
+// log10(0) is minus infinity. Use a value that is outside any graph,
+// so the loop over vg_decimal_xpixel in screen.c stops at index 0.
+vg_decimal_xpixel[0]=0x7fff;
 }
 
 void make_allan_graph(int clear_old, int restart)

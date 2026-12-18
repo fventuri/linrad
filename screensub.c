@@ -341,6 +341,13 @@ char s[80];
 // mgw_p points to the screen position corresponding to mg_px
 // in the mg_ arrays.
 lir_mutex_lock(MUTEX_METER_GRAPH);
+// The screen must not rebuild baseband while holding its meter mutex.
+// Narrowband owns runtime rebuilds and schedules this display again.
+if(mg.scale_type == MG_SCALE_DBHZ && cg.meter_graph_on != 0 && bg_flatpoints < 8)
+  {
+  bg_update_filter++;
+  goto skip;
+  }
 if(mg_stonavg_mouse > mgw_p)mg_stonavg_mouse=mgw_p;
 if(mg_stonavg_mouse > mg_stonavg_x1)
   {
@@ -390,7 +397,7 @@ if(mg_stonavg_mouse > mg_stonavg_x1)
       break;
 
       case MG_SCALE_DBHZ:
-      if(bg_flatpoints < 8)make_bg_filter();
+
       t1-=DB2DBM+mg.cal_dbhz;
       sprintf(s,"S %.4fdB",t1);
       lir_pixwrite(ix,iy,s);
@@ -457,7 +464,7 @@ if(mg_stonavg_mouse > mg_stonavg_x1)
       case MG_SCALE_DBHZ:
       t1-=DB2DBM+mg.cal_dbhz;
       r1-=DB2DBM+mg.cal_dbhz;
-      if(bg_flatpoints < 8)make_bg_filter();
+
       sprintf(s,"S %.4fdB",t1);
       lir_pixwrite(ix,iy,s);
       iy+=text_height;
@@ -1393,10 +1400,13 @@ else
         cl=12;
         }
       t1=fft1_slowsum[i]*wg.xpoints_per_pixel;
+// At the lower end of fft1 there are no points below 0. Use the
+// mirrored point above i instead so the filter keeps its weight.
       for(k=1; k<wg.xpoints_per_pixel; k++)
         {
-        t1+=(fft1_slowsum[i+k]+fft1_slowsum[i-k])*(wg.xpoints_per_pixel-k);
-        if(liminfo[i+k]!=0||liminfo[i-k]!=0)cl=12;
+        t1+=(fft1_slowsum[i+k]+fft1_slowsum[i>=k ? i-k : i+k])*
+                                              (wg.xpoints_per_pixel-k);
+        if(liminfo[i+k]!=0||liminfo[i>=k ? i-k : i+k]!=0)cl=12;
         }
       update_wg(xpix,(int)(wg_yfac_log*log10(t1*wg_yfac_power)),cl);
       i+=wg.xpoints_per_pixel;

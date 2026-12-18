@@ -30,6 +30,8 @@
 #include "vernr.h"
 #include "options.h"
 #include <string.h>
+#include <stdint.h>
+#include <time.h>
 
 #if OSNUM == OSNUM_WINDOWS
 #include "wscreen.h"
@@ -701,6 +703,34 @@ typedef struct {
 
 #define MAX_SDRPLAY3_PARM 31
 #define RX2_OFFSET 10000
+// A frequency or gain change the SDK refuses is tried again every
+// SDRPLAY3_UPDATE_RETRY_STEP seconds for SDRPLAY3_UPDATE_RETRY_TIME seconds.
+#define SDRPLAY3_UPDATE_RETRY_TIME 1.0
+// Stream guard: the stream is stopped and started again when no samples
+// came for SDRPLAY3_NO_DATA_TIME seconds, or when the sample numbering of
+// the API (firstSampleNum) broke on SDRPLAY3_BREAKS_LIMIT packets within
+// one second. Such breaks were observed together with a comb and whistle.
+// In dual mode every numbering break or subsequent reset stops admission
+// immediately and requests a common restart. Initial sample numbers must
+// agree before admission; unequal startup origins also request a restart.
+// Natural unsigned sample-counter wrapping is not a numbering break.
+// Single-tuner mode retains the threshold policy.
+// At most one restart
+// per SDRPLAY3_RESTART_GAP seconds; after SDRPLAY3_RESTARTS_MAX restarts
+// without a sustained observed recovery Linrad stops with error 2697.
+// Recovery requires data and zero numbering breaks in each inspected
+// interval, no DeviceFailure or no-data timeout, and no long inspection gap.
+// Dual-tuner admission additionally requires a common sample timeline.
+#define SDRPLAY3_NO_DATA_TIME 2.0
+#define SDRPLAY3_BREAKS_LIMIT 50
+#define SDRPLAY3_RESTART_GAP 5.0
+#define SDRPLAY3_RESTARTS_MAX 3
+#define SDRPLAY3_RECOVERY_TIME 10.0
+#define SDRPLAY3_GUARD_MAX_GAP 1.5
+// Smallest backward jump of firstSampleNum taken as the API counter wrap
+// (2^24 samples: 33 s at 500 kHz, 8 s at 2 MHz).
+#define SDRPLAY3_WRAP_MIN_BACK 0x01000000u
+#define SDRPLAY3_UPDATE_RETRY_STEP 0.05
 
 static P_SDRPLAY3 sdrplay3_parms;
 
@@ -709,7 +739,82 @@ static P_SDRPLAY3 sdrplay3_parms;
  * 1 = return without processing data
  * 0 = process data
  */
-int sdrplay3_cancel_flag;
+volatile int32_t sdrplay3_cancel_flag;
+/*
+ * number of callbacks at work right now: stream callbacks that are using
+ * timf1_char, and event callbacks of the current stream.
+ * A callback counts itself in before it reads sdrplay3_cancel_flag and
+ * out when it is done with the buffers and the event. At shutdown the
+ * flag is set first, then we wait for the count to reach zero. Both
+ * sides use interlocked operations (full memory barriers), so a callback
+ * either sees the flag or is waited for. No callback can touch the
+ * buffers or the event after sdrplay3_input() has returned, also when
+ * sdrplay_api_Uninit() failed and the SDK threads are still running.
+ */
+static volatile int32_t sdrplay3_callbacks_running = 0;
+/*
+ * number of the current stream, given to sdrplay_api_Init() as cbContext,
+ * or 0 while no stream runs (from the stop until the next Init). If Uninit
+ * failed and the input is started again, callbacks of the old stream carry
+ * the old number and do nothing, also while the next start is prepared.
+ */
+static volatile int32_t sdrplay3_stream_no = 0;
+// Stream guard: numbering breaks counted by the stream callbacks (both
+// tuners, interlocked), next expected firstSampleNum per tuner (written
+// only by that tuner's callback, reset while no callback runs), and a
+// device failure reported by the event callback.
+static volatile int32_t sdrplay3_breaks = 0;
+// Patch 44: the counter is written by the callbacks of both tuners with
+// a compare-exchange; read it the same way, never with a plain read.
+static int32_t sdrplay3_breaks_read(void)
+{
+  return lir_interlocked_compare_exchange(&sdrplay3_breaks, 0, 0);
+}
+static unsigned int sdrplay3_next_sample[2];
+static int sdrplay3_have_next[2];
+// Each callback publishes its initial sample number once per stream.
+// The reader admits dual data only after both origins agree. Any later
+// discontinuity latches a fault before the bad packet can be published.
+static unsigned int sdrplay3_first_sample[2];
+static volatile int32_t sdrplay3_start_ready[2];
+static volatile int32_t sdrplay3_timeline_fault;
+static volatile int32_t sdrplay3_device_failure = 0;
+// Set while a stream guard restart searches for the device again: the
+// search then gives up after SDRPLAY3_RESTART_FIND_TIME seconds, timed on
+// the monotonic clock from sdrplay3_restart_find_t0.
+static int sdrplay3_restart_find = 0;
+static double sdrplay3_restart_find_t0;
+static double sdrplay3_elapsed_time(void);
+#define SDRPLAY3_RESTART_FIND_TIME 5.0
+static int32_t sdrplay3_stream_count = 0;
+
+// Patch 53: acquire a common dual-tuner origin before exposing samples.
+// Metadata and pre-LIVE copies share a short CAS lock; no SDK calls or IO.
+// Phase: 0 continuity, 1 selected S, 2 LIVE, 3 startup failure.
+#define SDRPLAY3_STARTUP_TIME 1.5
+static volatile int32_t sdrplay3_startup_lock;
+static volatile int32_t sdrplay3_startup_phase;
+static unsigned int sdrplay3_acquire_next[2], sdrplay3_contiguous[2];
+static int sdrplay3_acquire_have[2], sdrplay3_admitted[2];
+static unsigned int sdrplay3_acquire_gaps[2], sdrplay3_start_sample;
+static unsigned int sdrplay3_start_generation, sdrplay3_settle_samples;
+static unsigned int sdrplay3_lead_samples;
+static double sdrplay3_start_time, sdrplay3_start_duration;
+static volatile int32_t sdrplay3_start_reason; // 0 none, 1 timeout, 2 past S, 3 ambiguity
+static volatile int32_t sdrplay3_resets[2], sdrplay3_wraps[2];
+static volatile int32_t sdrplay3_samples[2];
+
+
+// Patch 54: one immutable first-fault record per tuner per Init.
+// State 0 empty, 1 being written, 2 ready (CAS publishes all fields).
+static struct {
+  volatile int32_t state;
+  unsigned int expected, first, n, reset;
+  int32_t stream;
+  int reason; // 1 numbering, 2 reset, 3 unpaired wrap, 4 ring capacity
+  double elapsed;
+} sdrplay3_first_fault[2];
+
 // borrowed from airspy.c
 extern int timf1p_sdr2;
 
@@ -783,6 +888,11 @@ static p_sdrplay_api_Init sdrplay_api_Init;
 static p_sdrplay_api_Uninit sdrplay_api_Uninit;
 static p_sdrplay_api_Update sdrplay_api_Update;
 
+// Set when sdrplay_api_Uninit(), ReleaseDevice() or Close() failed: SDK
+// threads may still run code of the library, so unload_library() keeps it
+// loaded until Linrad exits (also when a later start or the setup fails).
+static int sdrplay3_keep_library = 0;
+
 #if(OSNUM == OSNUM_WINDOWS)
 #include <windows.h>
 static HANDLE sdrplay3_libhandle;
@@ -797,6 +907,8 @@ static void *get_function_address(const char *name) {
 }
 static void unload_library(void)
 {
+  if (sdrplay3_keep_library)
+    return;
   if (sdrplay3_status & sdrplay3_Library_Loaded_Flag)
     FreeLibrary(sdrplay3_libhandle);
   sdrplay3_status &= ~sdrplay3_Library_Loaded_Flag;
@@ -821,6 +933,8 @@ static void *get_function_address(const char *name) {
 }
 static void unload_library(void)
 {
+  if (sdrplay3_keep_library)
+    return;
   if (sdrplay3_status & sdrplay3_Library_Loaded_Flag)
     dlclose(sdrplay3_libhandle);
   sdrplay3_status &= ~sdrplay3_Library_Loaded_Flag;
@@ -3289,13 +3403,15 @@ void init_sdrplay3(void)
     line += 2;
     lir_text(3, line, "RSPduo Dual Tuner - Settings for RX #2");
     if (sdrplay3_select_rx2_settings(&line) != 0) {
-      sdrplay_api_Uninit(device.dev);
+      if (sdrplay_api_Uninit(device.dev) != sdrplay_api_Success)
+        sdrplay3_keep_library = 1;
       goto release_sdrplay3_device;
     }
   }
 
   err = sdrplay_api_Uninit(device.dev);
   if (err != sdrplay_api_Success) {
+    sdrplay3_keep_library = 1;
     lir_text(3, 2, "sdrplay3: sdrplay_api_Uninit() failed.");
     lir_text(5, 7, press_any_key);
     await_keyboard();
@@ -3316,6 +3432,7 @@ release_sdrplay3_device:
   }
   err = sdrplay_api_ReleaseDevice(&device);
   if (err != sdrplay_api_Success) {
+    sdrplay3_keep_library = 1;
     lir_text(3, 2, "sdrplay3: sdrplay_api_ReleaseDevice() failed.");
     lir_text(5, 7, press_any_key);
     await_keyboard();
@@ -3329,6 +3446,7 @@ release_sdrplay3_device:
   err = sdrplay_api_Close();
   sdrplay3_status &= ~sdrplay3_API_Opened_Flag;
   if (err != sdrplay_api_Success) {
+    sdrplay3_keep_library = 1;
     lir_text(3, 2, "sdrplay3: sdrplay_api_Close() failed.");
     lir_text(5, 7, press_any_key);
     await_keyboard();
@@ -3389,9 +3507,14 @@ static int sdrplay3_set_device(double dt1)
       break;
     }
 
-    sprintf(s,"SDRplay RSP not found %.2f", current_time() - dt1);
-    lir_text(3, 5, s);
-    lir_refresh_screen();
+    if (sdrplay3_restart_find) {
+      if (sdrplay3_elapsed_time() - sdrplay3_restart_find_t0 > SDRPLAY3_RESTART_FIND_TIME)
+        goto unlock_sdrplay3_device_api;
+    } else {
+      sprintf(s,"SDRplay RSP not found %.2f", current_time() - dt1);
+      lir_text(3, 5, s);
+      lir_refresh_screen();
+    }
     if (kill_all_flag)
       goto unlock_sdrplay3_device_api;
 
@@ -3607,17 +3730,502 @@ static void sdrplay3_set_bias_t(void)
   return;
 }
 
+// Patch 56: store a flag that other threads read with interlocked reads.
+static void sdrplay3_store(volatile int32_t *p, int32_t value)
+{
+  int32_t old;
+
+  do {
+    old = lir_interlocked_compare_exchange(p, 0, 0);
+  } while (lir_interlocked_compare_exchange(p, old, value) != old);
+}
+
+static void sdrplay3_callback_count(int32_t step)
+{
+  int32_t old;
+
+  do {
+    old = lir_interlocked_compare_exchange(&sdrplay3_callbacks_running, 0, 0);
+  } while (lir_interlocked_compare_exchange(&sdrplay3_callbacks_running,
+                                            old, old + step) != old);
+}
+
+// Returns 0 when the callback must not touch the buffers.
+static int sdrplay3_callback_enter(void *cbContext)
+{
+  sdrplay3_callback_count(1);
+  // Patch 56: the other tuner's callback and the input thread change these
+  // with interlocked operations; plain reads would be data races.
+  if (lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 0, 0) ||
+      (int32_t)(intptr_t)cbContext !=
+      lir_interlocked_compare_exchange(&sdrplay3_stream_no, 0, 0)) {
+    sdrplay3_callback_count(-1);
+    return 0;
+  }
+  return 1;
+}
+
+// Patch 41: the API sample counter wraps. About 716 s after the start of an
+// RSPduo stream firstSampleNum went back by 357913942 (once 357897220) at
+// 500 kHz, on both tuners at once, with no reset and no lost sample: the
+// API counts ADC samples in 32 bits and divides by the decimation, so the
+// jump back is 2^32/D for a whole D (12 at 500 kHz). Only such a jump is
+// taken as the wrap; in dual-tuner mode the other tuner must make the same
+// jump at the same sample number, so A and B stay aligned.
+static unsigned int sdrplay3_wrap_back[2];
+// Sample number at which a tuner took the wrap and waits for the other
+// one; 0 = none (a wrap point is never 0: it is at least the jump).
+static volatile int32_t sdrplay3_wrap_at[2];
+// Next expected sample number of each tuner, for the other callback.
+static volatile int32_t sdrplay3_wrap_pos[2];
+
+static void sdrplay3_wrap_publish(int t, unsigned int next)
+{
+  int32_t old;
+
+  do {
+    old = lir_interlocked_compare_exchange(&sdrplay3_wrap_pos[t], 0, 0);
+  } while (lir_interlocked_compare_exchange(&sdrplay3_wrap_pos[t], old,
+                                            (int32_t)next) != old);
+}
+
+static int sdrplay3_wrap_size(unsigned int back)
+{
+  uint64_t d, e, diff;
+
+  if (back < SDRPLAY3_WRAP_MIN_BACK || back > 0x80000000u)
+    return 0;
+  d = (0x100000000ull + back / 2) / back;
+  e = 0x100000000ull / d;
+  diff = back > e ? back - e : e - back;
+  return diff <= (e >> 12);
+}
+
+// Dual-tuner mode: 1 if the wrap of tuner t at sample number "at" may be
+// taken: the other tuner made the same one, or has not got there yet.
+// Each side writes its own state before it reads the other's, so when both
+// callbacks run at the same time at least one of them sees the other.
+static int sdrplay3_wrap_pair(int t, unsigned int at, unsigned int back)
+{
+  int o = 1 - t;
+  int32_t w;
+  unsigned int pos;
+
+  w = lir_interlocked_compare_exchange(&sdrplay3_wrap_at[o], 0, 0);
+  if (w != 0) {
+    if ((unsigned int)w != at || sdrplay3_wrap_back[o] != back)
+      return 0;
+    lir_interlocked_compare_exchange(&sdrplay3_wrap_at[o], w, 0);
+    return 1;
+  }
+  sdrplay3_wrap_back[t] = back;
+  lir_interlocked_compare_exchange(&sdrplay3_wrap_at[t], 0, (int32_t)at);
+  w = lir_interlocked_compare_exchange(&sdrplay3_wrap_at[o], 0, 0);
+  if (w != 0) {
+    if ((unsigned int)w == at && sdrplay3_wrap_back[o] == back) {
+      lir_interlocked_compare_exchange(&sdrplay3_wrap_at[o], w, 0);
+      lir_interlocked_compare_exchange(&sdrplay3_wrap_at[t], (int32_t)at, 0);
+      return 1;
+    }
+    // Both tuners jumped at the same time, but not by the same jump at
+    // the same sample number: a break.
+    lir_interlocked_compare_exchange(&sdrplay3_wrap_at[t], (int32_t)at, 0);
+    return 0;
+  }
+  // The other tuner already went past "at" without the jump.
+  pos = (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_wrap_pos[o],
+                                                        0, 0);
+  if (pos - at - 1 < 0x80000000u) {
+    lir_interlocked_compare_exchange(&sdrplay3_wrap_at[t], (int32_t)at, 0);
+    return 0;
+  }
+  return 1;
+}
+
+
+
+static void sdrplay3_capture_fault(int t, int reason, unsigned int expected,
+                    unsigned int first, unsigned int n, unsigned int reset)
+{
+  if (device.tuner != sdrplay_api_Tuner_Both ||
+      lir_interlocked_compare_exchange(&sdrplay3_first_fault[t].state,0,1) != 0)
+    return;
+  sdrplay3_first_fault[t].expected = expected;
+  sdrplay3_first_fault[t].first = first;
+  sdrplay3_first_fault[t].n = n;
+  sdrplay3_first_fault[t].reset = reset;
+  // stream_count and start_time are immutable until callbacks have drained.
+  sdrplay3_first_fault[t].stream = sdrplay3_stream_count;
+  sdrplay3_first_fault[t].reason = reason;
+  sdrplay3_first_fault[t].elapsed = sdrplay3_elapsed_time()-sdrplay3_start_time;
+  lir_interlocked_compare_exchange(&sdrplay3_first_fault[t].state,1,2);
+}
+
+// Input thread only. Never wait on state 1: the writer may be preempted.
+// Also called after draining callbacks, before a restart resets the records.
+static void sdrplay3_log_fault(const char *stage)
+{
+  int t;
+  FILE *f = NULL;
+  for (t = 0; t < 2; t++) {
+    if (lir_interlocked_compare_exchange(&sdrplay3_first_fault[t].state,0,0) != 2)
+      continue;
+    if (!f) f = fopen("sdrplay-stream.log", "a");
+    if (!f) return;
+    fprintf(f, "  first_fault54 stage=%s tuner=%c stream=%d elapsed=%.6f "
+            "reason=%d expected=%u first=%u n=%u reset=%u\n", stage,
+            'A'+t, (int)sdrplay3_first_fault[t].stream,
+            sdrplay3_first_fault[t].elapsed, sdrplay3_first_fault[t].reason,
+            sdrplay3_first_fault[t].expected, sdrplay3_first_fault[t].first,
+            sdrplay3_first_fault[t].n, sdrplay3_first_fault[t].reset);
+  }
+  if (f) fclose(f);
+}
+
+static void sdrplay3_counter_add(volatile int32_t *p, unsigned int n)
+{
+  int32_t old;
+  do {
+    old = lir_interlocked_compare_exchange(p, 0, 0);
+  } while (lir_interlocked_compare_exchange(p, old,
+                     (int32_t)((uint32_t)old + n)) != old);
+}
+
+static int sdrplay3_startup_phase_read(void)
+{
+  return lir_interlocked_compare_exchange(&sdrplay3_startup_phase, 0, 0);
+}
+
+static int sdrplay3_startup_take(void)
+{
+  // The input thread must never wait for a preempted callback to log/check
+  // the deadline. Callbacks have their own cancellable, timed acquisition.
+  return lir_interlocked_compare_exchange(&sdrplay3_startup_lock, 0, 1) == 0;
+}
+
+static void sdrplay3_startup_release(void)
+{
+  lir_interlocked_compare_exchange(&sdrplay3_startup_lock, 1, 0);
+}
+
+// Only before Init, with callbacks cancelled/drained. Sample units, not ADC
+// clocks: the helper accounts for IF conversion and output decimation.
+static void sdrplay3_startup_reset(void)
+{
+  double rate = sdrplay3_get_samplerate();
+  int t;
+  sdrplay3_startup_lock = sdrplay3_startup_phase = 0;
+  sdrplay3_start_sample = sdrplay3_start_generation = 0;
+  sdrplay3_start_reason = 0;
+  sdrplay3_start_duration = 0;
+  sdrplay3_settle_samples = (unsigned int)ceil(rate * 0.250);
+  sdrplay3_lead_samples = (unsigned int)ceil(rate * 0.050);
+  for (t = 0; t < 2; t++) {
+    // Init has not started; the previous generation is closed/drained.
+    sdrplay3_first_fault[t].state = 0;
+    sdrplay3_acquire_have[t] = sdrplay3_admitted[t] = 0;
+    sdrplay3_acquire_next[t] = sdrplay3_contiguous[t] = 0;
+    sdrplay3_acquire_gaps[t] = 0;
+    sdrplay3_resets[t] = sdrplay3_wraps[t] = sdrplay3_samples[t] = 0;
+  }
+  sdrplay3_start_time = sdrplay3_elapsed_time();
+}
+
+// Caller owns startup_lock and the consumer is closed (phase != LIVE).
+// A preceding first-S copy may have staged data; nobody has consumed it.
+static void sdrplay3_startup_invalidate(void)
+{
+  int t;
+  sdrplay3_start_generation++;
+  lir_interlocked_compare_exchange(&sdrplay3_startup_phase, 1, 0);
+  timf1p_sdr = timf1p_sdr2 = timf1p_pa;
+  for (t = 0; t < 2; t++) {
+    sdrplay3_acquire_have[t] = sdrplay3_admitted[t] = 0;
+    sdrplay3_contiguous[t] = 0;
+    sdrplay3_have_next[t] = 0;
+    lir_interlocked_compare_exchange(&sdrplay3_start_ready[t], 1, 0);
+    sdrplay3_wrap_at[t] = sdrplay3_wrap_pos[t] = 0;
+    lir_interlocked_compare_exchange(&sdrplay3_samples[t],
+        lir_interlocked_compare_exchange(&sdrplay3_samples[t], 0, 0), 0);
+  }
+}
+
+static void sdrplay3_startup_fail(int reason)
+{
+  int phase = sdrplay3_startup_phase_read();
+  if (phase == 2 || phase == 3)
+    return;
+  if (lir_interlocked_compare_exchange(&sdrplay3_startup_phase, phase, 3) != phase)
+    return;
+  lir_interlocked_compare_exchange(&sdrplay3_start_reason, 0, reason);
+  sdrplay3_start_duration = sdrplay3_elapsed_time() - sdrplay3_start_time;
+  lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+}
+
+// A lock owner may have been preempted. Close admission atomically without
+// touching its metadata/ring. The stop path still drains that callback.
+static void sdrplay3_startup_timeout(void)
+{
+  int phase = sdrplay3_startup_phase_read();
+  while (phase < 2) {
+    if (lir_interlocked_compare_exchange(&sdrplay3_startup_phase, phase, 3) == phase) {
+      lir_interlocked_compare_exchange(&sdrplay3_start_reason, 0, 1);
+      lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+      break;
+    }
+    phase = sdrplay3_startup_phase_read();
+  }
+}
+
+// Returns 1 if this dual stream exceeded its monotonic acquisition deadline.
+// Called by the normal input thread even when no callback/data event arrives.
+static int sdrplay3_startup_expired(void)
+{
+  int expired;
+  if (device.tuner != sdrplay_api_Tuner_Both ||
+      sdrplay3_startup_phase_read() == 2)
+    return 0;
+  if (!sdrplay3_startup_take()) {
+    if (sdrplay3_elapsed_time() - sdrplay3_start_time >= SDRPLAY3_STARTUP_TIME)
+      sdrplay3_startup_timeout();
+    return lir_interlocked_compare_exchange(&sdrplay3_start_reason, 0, 0) == 1;
+  }
+  if (sdrplay3_startup_phase_read() != 2 &&
+      sdrplay3_elapsed_time() - sdrplay3_start_time >= SDRPLAY3_STARTUP_TIME)
+    sdrplay3_startup_fail(1);
+  expired = lir_interlocked_compare_exchange(&sdrplay3_start_reason, 0, 0) == 1;
+  sdrplay3_startup_release();
+  return expired;
+}
+
+// -1 discards the packet. Otherwise return the leading sample count to
+// skip. A nonzero *locked keeps the lock THROUGH the callback's copy.
+// Rechecking phase after CAS prevents a waiter from invalidating LIVE.
+static int sdrplay3_startup_begin(int t, unsigned int first,
+                      unsigned int n, unsigned int reset, int *locked)
+{
+  unsigned int skip, later, delta;
+  int phase, discontinuity;
+  *locked = 0;
+  if (device.tuner != sdrplay_api_Tuner_Both)
+    return 0;
+  if (reset)
+    sdrplay3_counter_add(&sdrplay3_resets[t], 1);
+  if (sdrplay3_startup_phase_read() == 2)
+    return 0;
+  while (lir_interlocked_compare_exchange(&sdrplay3_startup_lock, 0, 1)) {
+    if (lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 0, 0))
+      return -1;
+    if (sdrplay3_startup_phase_read() == 2)
+      return 0;
+    if (sdrplay3_elapsed_time() - sdrplay3_start_time >= SDRPLAY3_STARTUP_TIME) {
+      sdrplay3_startup_timeout();
+      return -1;
+    }
+    lir_sleep(0);
+  }
+  *locked = 1;
+  phase = sdrplay3_startup_phase_read();
+  if (phase == 2) {
+    sdrplay3_startup_release();
+    *locked = 0;
+    return 0;
+  }
+  if (phase == 3 ||
+      lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 0, 0))
+    return -1;
+  if (sdrplay3_elapsed_time() - sdrplay3_start_time >= SDRPLAY3_STARTUP_TIME) {
+    sdrplay3_startup_fail(1);
+    return -1;
+  }
+  discontinuity = sdrplay3_acquire_have[t] &&
+                                      first != sdrplay3_acquire_next[t];
+  if (reset || discontinuity) {
+    if (discontinuity && !reset)
+      sdrplay3_acquire_gaps[t]++;
+    if (phase == 1) {
+      sdrplay3_startup_invalidate();
+      phase = 0;
+    }
+    sdrplay3_contiguous[t] = 0;
+    sdrplay3_acquire_have[t] = 0;
+  }
+  if (reset || !n)
+    return -1;
+  sdrplay3_acquire_next[t] = first + n;
+  sdrplay3_acquire_have[t] = 1;
+  if (sdrplay3_contiguous[t] < sdrplay3_settle_samples) {
+    unsigned int left = sdrplay3_settle_samples - sdrplay3_contiguous[t];
+    sdrplay3_contiguous[t] += n < left ? n : left;
+  }
+  if (!phase && sdrplay3_contiguous[0] >= sdrplay3_settle_samples &&
+                sdrplay3_contiguous[1] >= sdrplay3_settle_samples) {
+    delta = sdrplay3_acquire_next[0] - sdrplay3_acquire_next[1];
+    if (delta == 0x80000000u) {
+      sdrplay3_startup_fail(3);
+      return -1;
+    }
+    later = delta < 0x80000000u ? sdrplay3_acquire_next[0]
+                              : sdrplay3_acquire_next[1];
+    sdrplay3_start_sample = later + sdrplay3_lead_samples;
+    sdrplay3_start_generation++;
+    lir_interlocked_compare_exchange(&sdrplay3_startup_phase, 0, 1);
+    phase = 1;
+  }
+  if (phase != 1)
+    return -1;
+  if (sdrplay3_admitted[t])
+    return 0;
+  skip = sdrplay3_start_sample - first;
+  if (skip >= 0x80000000u) {
+    sdrplay3_startup_fail(2);
+    return -1;
+  }
+  if (skip >= n)
+    return -1; // [first, first+n): ending exactly at S is still empty.
+  return (int)skip;
+}
+
+static void sdrplay3_startup_done(int locked, int t, unsigned int n)
+{
+  if (device.tuner == sdrplay_api_Tuner_Both && n) {
+    sdrplay3_counter_add(&sdrplay3_samples[t], n);
+    if (locked && !lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0)) {
+      sdrplay3_admitted[t] = 1;
+      if (sdrplay3_admitted[0] && sdrplay3_admitted[1]) {
+        sdrplay3_start_duration = sdrplay3_elapsed_time() - sdrplay3_start_time;
+        // Full barrier publishes BOTH finished copies and their origins.
+        lir_interlocked_compare_exchange(&sdrplay3_startup_phase, 1, 2);
+      }
+    }
+  }
+  if (locked)
+    sdrplay3_startup_release();
+}
+
+// Count a packet whose first sample number is not the one after the
+// previous packet of the same tuner. A reset from the API starts again.
+static void sdrplay3_check_numbering(int t, unsigned int first,
+                                     unsigned int n, unsigned int reset)
+{
+  int32_t old, w;
+  unsigned int back;
+
+  if (!reset && sdrplay3_have_next[t]) {
+    back = sdrplay3_next_sample[t] - first;
+    if (sdrplay3_wrap_size(back) &&
+        (device.tuner != sdrplay_api_Tuner_Both ||
+         sdrplay3_wrap_pair(t, sdrplay3_next_sample[t], back))) {
+      if (device.tuner == sdrplay_api_Tuner_Both)
+        sdrplay3_counter_add(&sdrplay3_wraps[t], 1);
+      sdrplay3_next_sample[t] = first + n;
+      if (device.tuner == sdrplay_api_Tuner_Both)
+        sdrplay3_wrap_publish(t, first + n);
+      return;
+    }
+    // The other tuner took the wrap here and this one goes on without it.
+    if (device.tuner == sdrplay_api_Tuner_Both &&
+        first == sdrplay3_next_sample[t]) {
+      sdrplay3_wrap_publish(t, first + n);
+      w = lir_interlocked_compare_exchange(&sdrplay3_wrap_at[1 - t], 0, 0);
+      if (w != 0 && (unsigned int)w == first) {
+        sdrplay3_capture_fault(t, 3, sdrplay3_next_sample[t], first, n, reset);
+        lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+      }
+    }
+  }
+  if (device.tuner == sdrplay_api_Tuner_Both) {
+    if (sdrplay3_have_next[t]) {
+      if (reset || first != sdrplay3_next_sample[t]) {
+        sdrplay3_capture_fault(t, reset ? 2 : 1,
+                         sdrplay3_next_sample[t], first, n, reset);
+        lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+      }
+    } else {
+      sdrplay3_first_sample[t] = first;
+      lir_interlocked_compare_exchange(&sdrplay3_start_ready[t], 0, 1);
+    }
+  }
+  if (!reset && sdrplay3_have_next[t] && first != sdrplay3_next_sample[t]) {
+    do {
+      old = sdrplay3_breaks_read();
+    // The reader takes an unsigned difference; wrap without signed overflow.
+    } while (lir_interlocked_compare_exchange(&sdrplay3_breaks,
+                  old, old == INT32_MAX ? INT32_MIN : old + 1) != old);
+  }
+  sdrplay3_next_sample[t] = first + n;
+  sdrplay3_have_next[t] = 1;
+  if (device.tuner == sdrplay_api_Tuner_Both)
+    sdrplay3_wrap_publish(t, first + n);
+}
+
+// Consumer admission: availability alone does not prove A/B alignment.
+static int sdrplay3_timeline_ready(void)
+{
+  if (device.tuner != sdrplay_api_Tuner_Both)
+    return 1;
+  if (sdrplay3_startup_phase_read() != 2)
+    return 0;
+  if (!lir_interlocked_compare_exchange(&sdrplay3_start_ready[0], 1, 1) ||
+      !lir_interlocked_compare_exchange(&sdrplay3_start_ready[1], 1, 1))
+    return 0;
+  if (sdrplay3_first_sample[0] != sdrplay3_first_sample[1])
+    lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+  return !lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0);
+}
+
+// Never free buffers while an SDK callback still uses them. A hung SDK
+// call in the event callback cannot be cancelled safely: if quiescence
+// fails, terminate the process without cleanup or returning to the caller.
+static void sdrplay3_stop_callbacks(void)
+{
+  double deadline;
+  lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 0, 1);
+  deadline = lir_monotonic_time() + 2.;
+  while (lir_interlocked_compare_exchange(&sdrplay3_callbacks_running, 0, 0) != 0) {
+    if (lir_monotonic_time() >= deadline) {
+      if (lir_interlocked_compare_exchange(&sdrplay3_callbacks_running, 0, 0) == 0)
+        break;
+      lir_fatal_error(2698);
+    }
+    lir_sleep(1000);
+  }
+}
+
 static void sdrplay3_rx_callback(short *si, short *sq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, void *cbContext)
 {
-  UNUSED(params);
-  UNUSED(reset);
-  UNUSED(cbContext);
-
-  unsigned int i;
+  unsigned int i, first;
+  int skip, locked;
   short int *iz;
 
-  if (sdrplay3_cancel_flag)
+  if (!sdrplay3_callback_enter(cbContext))
     return;
+  first = params->firstSampleNum;
+  skip = sdrplay3_startup_begin(0, first, numSamples, reset, &locked);
+  if (skip < 0) {
+    sdrplay3_startup_done(locked, 0, 0);
+    sdrplay3_callback_count(-1);
+    return;
+  }
+  si += skip;
+  sq += skip;
+  first += (unsigned int)skip;
+  numSamples -= (unsigned int)skip;
+  sdrplay3_check_numbering(0, first, numSamples, reset);
+  // Keep one frame free: a full lap must never look like an empty ring.
+  // The reader can only free more space while this callback is copying.
+  if (device.tuner == sdrplay_api_Tuner_Both &&
+      numSamples > (unsigned int)(((timf1p_pa - timf1p_sdr - 8) &
+                                                   timf1_bytemask) / 8)) {
+    // Numbering has already advanced; expected is set to first for a capacity fault.
+    sdrplay3_capture_fault(0, 4, first, first, numSamples, reset);
+    lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+  }
+  if (device.tuner == sdrplay_api_Tuner_Both && lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0)) {
+    sdrplay3_startup_done(locked, 0, 0);
+    sdrplay3_callback_count(-1);
+    return;
+  }
 
   if (!(device.tuner == sdrplay_api_Tuner_Both)) {
     for (i = 0; i < numSamples; i++) {
@@ -3628,7 +4236,9 @@ static void sdrplay3_rx_callback(short *si, short *sq, sdrplay_api_StreamCbParam
     }
     if (((timf1p_sdr - timf1p_pa + timf1_bytes) & timf1_bytemask) >=
                                                       snd[RXAD].block_bytes) {
-      lir_set_event(EVENT_HWARE1_RXREADY);
+      if (device.tuner != sdrplay_api_Tuner_Both ||
+          sdrplay3_startup_phase_read() == 2)
+        lir_set_event(EVENT_HWARE1_RXREADY);
     }
   } else {
     for (i = 0; i < numSamples; i++) {
@@ -3641,24 +4251,53 @@ static void sdrplay3_rx_callback(short *si, short *sq, sdrplay_api_StreamCbParam
                                                       snd[RXAD].block_bytes &&
         ((timf1p_sdr2 - timf1p_pa + timf1_bytes) & timf1_bytemask) >=
                                                       snd[RXAD].block_bytes) {
-      lir_set_event(EVENT_HWARE1_RXREADY);
+      if (device.tuner != sdrplay_api_Tuner_Both ||
+          sdrplay3_startup_phase_read() == 2)
+        lir_set_event(EVENT_HWARE1_RXREADY);
     }
   }
 
+  sdrplay3_startup_done(locked, 0, numSamples);
+  if (locked && sdrplay3_startup_phase_read() == 2)
+    lir_set_event(EVENT_HWARE1_RXREADY);
+  sdrplay3_callback_count(-1);
   return;
 }
 
 static void sdrplay3_rx2_callback(short *si, short *sq, sdrplay_api_StreamCbParamsT *params, unsigned int numSamples, unsigned int reset, void *cbContext)
 {
-  UNUSED(params);
-  UNUSED(reset);
-  UNUSED(cbContext);
-
-  unsigned int i;
+  unsigned int i, first;
+  int skip, locked;
   short int *iz;
 
-  if (sdrplay3_cancel_flag)
+  if (!sdrplay3_callback_enter(cbContext))
     return;
+  first = params->firstSampleNum;
+  skip = sdrplay3_startup_begin(1, first, numSamples, reset, &locked);
+  if (skip < 0) {
+    sdrplay3_startup_done(locked, 1, 0);
+    sdrplay3_callback_count(-1);
+    return;
+  }
+  si += skip;
+  sq += skip;
+  first += (unsigned int)skip;
+  numSamples -= (unsigned int)skip;
+  sdrplay3_check_numbering(1, first, numSamples, reset);
+  // Keep one frame free: a full lap must never look like an empty ring.
+  // The reader can only free more space while this callback is copying.
+  if (device.tuner == sdrplay_api_Tuner_Both &&
+      numSamples > (unsigned int)(((timf1p_pa - timf1p_sdr2 - 8) &
+                                                   timf1_bytemask) / 8)) {
+    // Numbering has already advanced; expected is set to first for a capacity fault.
+    sdrplay3_capture_fault(1, 4, first, first, numSamples, reset);
+    lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 1);
+  }
+  if (device.tuner == sdrplay_api_Tuner_Both && lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0)) {
+    sdrplay3_startup_done(locked, 1, 0);
+    sdrplay3_callback_count(-1);
+    return;
+  }
 
   for (i = 0; i < numSamples; i++) {
     iz = (short int*)(&timf1_char[timf1p_sdr2]);
@@ -3674,14 +4313,29 @@ static void sdrplay3_rx2_callback(short *si, short *sq, sdrplay_api_StreamCbPara
     lir_set_event(EVENT_HWARE1_RXREADY);
   }
 
+  sdrplay3_startup_done(locked, 1, numSamples);
+  if (locked && sdrplay3_startup_phase_read() == 2)
+    lir_set_event(EVENT_HWARE1_RXREADY);
+  sdrplay3_callback_count(-1);
   return;
 }
 
 static void sdrplay3_event_callback(sdrplay_api_EventT eventId, sdrplay_api_TunerSelectT tuner, sdrplay_api_EventParamsT *params, void *cbContext)
 {
   UNUSED(tuner);
-  UNUSED(cbContext);
 
+  // Events of an earlier stream (its SDK thread may still run after a
+  // failed Uninit) are ignored. The cancel flag (set while the stream
+  // starts and stops) does not apply: overload and device-removed events
+  // of the current stream are handled also during start. The callback is
+  // counted, so the stop waits for one that passed this check and is
+  // still at work: it cannot finish inside the next stream.
+  sdrplay3_callback_count(1);
+  if ((int32_t)(intptr_t)cbContext !=
+      lir_interlocked_compare_exchange(&sdrplay3_stream_no, 0, 0)) {
+    sdrplay3_callback_count(-1);
+    return;
+  }
   if (eventId == sdrplay_api_PowerOverloadChange) {
     sdrplay_api_PowerOverloadCbEventIdT powerOverloadChangeType = params->powerOverloadParams.powerOverloadChangeType;
     if (powerOverloadChangeType == sdrplay_api_Overload_Detected) {
@@ -3693,11 +4347,17 @@ static void sdrplay3_event_callback(sdrplay_api_EventT eventId, sdrplay_api_Tune
     }
   } else if (eventId == sdrplay_api_DeviceRemoved) {
     kill_all_flag = 1;
+#if SDRPLAY3PAR_VERNR >= 311
+  } else if (eventId == sdrplay_api_DeviceFailure) {
+    // The stream guard restarts the stream.
+    lir_interlocked_compare_exchange(&sdrplay3_device_failure, 0, 1);
+#endif
   } else if (eventId == sdrplay_api_RspDuoModeChange) {
     if (params->rspDuoModeParams.modeChangeType == sdrplay_api_MasterDllDisappeared) {
       kill_all_flag = 1;
     }
   }
+  sdrplay3_callback_count(-1);
 }
 
 static int start_streaming(void)
@@ -3713,9 +4373,18 @@ static int start_streaming(void)
   else
     callbacks.StreamBCbFn = NULL;
   callbacks.EventCbFn = sdrplay3_event_callback;
-  err = sdrplay_api_Init(device.dev, &callbacks, NULL);
-  if (err != sdrplay_api_Success)
+  // A new number for every stream, never 0. Events of this stream are
+  // handled from here on, also during Init.
+  if (sdrplay3_stream_count == INT32_MAX)
+    sdrplay3_stream_count = 0;
+  sdrplay3_stream_count++;
+  sdrplay3_store(&sdrplay3_stream_no, sdrplay3_stream_count);
+  err = sdrplay_api_Init(device.dev, &callbacks,
+                         (void*)(intptr_t)sdrplay3_stream_count);
+  if (err != sdrplay_api_Success) {
+    sdrplay3_store(&sdrplay3_stream_no, 0);
     return errcod;
+  }
   return 0;
 }
 
@@ -3930,6 +4599,7 @@ static int set_sdrplay3_att(void)
   int num_lna_states;
   uint8_t *lna_states;
   int lna_state;
+  unsigned char old_lna_state;
 
   freq = rx_channel_params->tunerParams.rfFreq.rfHz;
   lna_states = sdrplay3_find_lna_states(freq, &num_lna_states);
@@ -3937,10 +4607,14 @@ static int set_sdrplay3_att(void)
   lna_state = sdrplay3_rf_att_to_lna_state(fg.gain, num_lna_states, lna_states);
   if (rx_channel_params->tunerParams.gain.LNAstate != lna_state) {
     errcod = 2670;
+    old_lna_state = rx_channel_params->tunerParams.gain.LNAstate;
     rx_channel_params->tunerParams.gain.LNAstate = lna_state;
     err = sdrplay_api_Update(device.dev, device.tuner, sdrplay_api_Update_Tuner_Gr, sdrplay_api_Update_Ext1_None);
-    if (err != sdrplay_api_Success)
+    if (err != sdrplay_api_Success) {
+      // Not applied: keep the state the radio has, so we try again.
+      rx_channel_params->tunerParams.gain.LNAstate = old_lna_state;
       return errcod;
+    }
   }
   return 0;
 }
@@ -3951,6 +4625,7 @@ static int set_sdrplay3_frequency(void)
   int errcod;
   double frequency;
   double freq_corr;
+  double old_frequency;
 
   frequency = fg.passband_center * 1e6;
   frequency = fmax(frequency, SDRPLAY3_MIN_FREQ * 1e3);
@@ -3958,18 +4633,229 @@ static int set_sdrplay3_frequency(void)
   freq_corr = frequency * sdrplay3_parms.freq_corr_ppb * 1e-9;
   frequency += freq_corr;
   errcod = 2671;
+  old_frequency = rx_channel_params->tunerParams.rfFreq.rfHz;
   rx_channel_params->tunerParams.rfFreq.rfHz = frequency;
   err = sdrplay_api_Update(device.dev, device.tuner, sdrplay_api_Update_Tuner_Frf, sdrplay_api_Update_Ext1_None);
-  if (err != sdrplay_api_Success)
+  if (err != sdrplay_api_Success) {
+    // Not applied: keep the frequency the radio has, so the gain is
+    // chosen for it and we try again.
+    rx_channel_params->tunerParams.rfFreq.rfHz = old_frequency;
     return errcod;
+  }
   return 0;
+}
+
+// Settings of the selected device, given before Init.
+static int sdrplay3_setup_device(void)
+{
+  int errcod;
+
+  sdrplay3_set_samplerate();
+  sdrplay3_set_if_frequency();
+  sdrplay3_set_bandwidth();
+  errcod = sdrplay3_set_antenna();
+  if (errcod)
+    return errcod;
+  if (device.hwVer == SDRPLAY3_RSPdx_ID)
+    sdrplay3_set_rspdx_hdr_mode();
+#if SDRPLAY3PAR_VERNR >= 315
+  if (device.hwVer == SDRPLAY3_RSPdxR2_ID)
+    sdrplay3_set_rspdx_hdr_mode();
+#endif
+  sdrplay3_set_rf_gain();
+  sdrplay3_set_if_gain();
+  sdrplay3_set_frequency_correction();
+  sdrplay3_set_dc_offset_correction();
+  sdrplay3_set_iq_imbalance_correction();
+  sdrplay3_set_usb_transfer_mode();
+  sdrplay3_set_notch_filters();
+  sdrplay3_set_bias_t();
+  return 0;
+}
+
+// What is still open after a failed restart, for the cleanup.
+#define SDRPLAY3_RESTART_STREAMING 0
+#define SDRPLAY3_RESTART_SELECTED  1
+#define SDRPLAY3_RESTART_OPENED    2
+#define SDRPLAY3_RESTART_CLOSED    3
+
+// Stream guard: stop the stream and start it again. Returns 0, or the
+// error code of the step that failed; *left tells what is still open.
+// RSPduo in dual-tuner mode: after Uninit and Init alone, tuner B gave
+// only noise until Linrad was started again from the main menu (seen on
+// two RSPduos). There the device is released and set up again from the
+// beginning, as such a new start does.
+static int sdrplay3_restart_stream(int *left)
+{
+  int errcod;
+
+  *left = SDRPLAY3_RESTART_SELECTED;
+  sdrplay3_store(&sdrplay3_stream_no, 0);
+  sdrplay3_stop_callbacks();
+  sdrplay3_log_fault("restart drained");
+  if (sdrplay_api_Uninit(device.dev) != sdrplay_api_Success)
+    return 2691;
+  if (device.hwVer == SDRPLAY3_RSPduo_ID && device.tuner == sdrplay_api_Tuner_Both) {
+    *left = SDRPLAY3_RESTART_OPENED;
+    if (sdrplay_api_ReleaseDevice(&device) != sdrplay_api_Success)
+      return 2693;
+    *left = SDRPLAY3_RESTART_CLOSED;
+    sdrplay3_status &= ~sdrplay3_API_Opened_Flag;
+    if (sdrplay_api_Close() != sdrplay_api_Success)
+      return 2695;
+    errcod = sdrplay3_open_api();
+    if (errcod || !(sdrplay3_status & sdrplay3_API_Opened_Flag))
+      return errcod ? errcod : 2611;
+    // On failure sdrplay3_set_device() closes the API itself.
+    sdrplay3_restart_find = 1;
+    sdrplay3_restart_find_t0 = sdrplay3_elapsed_time();
+    errcod = sdrplay3_set_device(current_time());
+    sdrplay3_restart_find = 0;
+    if (errcod)
+      return errcod;
+    *left = SDRPLAY3_RESTART_SELECTED;
+    errcod = sdrplay3_setup_device();
+    if (errcod)
+      return errcod;
+  }
+  // No callback runs now. Both tuners start again at the read pointer,
+  // so the samples of A and B stay in step.
+  timf1p_sdr = timf1p_pa;
+  timf1p_sdr2 = timf1p_pa;
+  sdrplay3_have_next[0] = 0;
+  sdrplay3_have_next[1] = 0;
+  sdrplay3_wrap_at[0] = sdrplay3_wrap_at[1] = 0;
+  sdrplay3_wrap_pos[0] = sdrplay3_wrap_pos[1] = 0;
+  sdrplay3_store(&sdrplay3_start_ready[0], 0);
+  sdrplay3_store(&sdrplay3_start_ready[1], 0);
+  sdrplay3_store(&sdrplay3_timeline_fault, 0);
+  sdrplay3_store(&sdrplay3_device_failure, 0);
+  sdrplay3_startup_reset();
+  errcod = start_streaming();
+  if (errcod)
+    return errcod;
+  *left = SDRPLAY3_RESTART_STREAMING;
+  if (device.hwVer == SDRPLAY3_RSPduo_ID && device.tuner == sdrplay_api_Tuner_Both) {
+    errcod = sdrplay3_set_rx2_settings();
+    if (errcod)
+      return errcod;
+  }
+  // compare-exchange for its full memory barrier
+  sdrplay3_start_time = sdrplay3_elapsed_time();
+  lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 1, 0);
+  return 0;
+}
+
+// Elapsed guard/retry intervals must not follow wall-clock corrections.
+static double sdrplay3_elapsed_time(void)
+{
+#if OSNUM == OSNUM_LINUX
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    lirerr(10002);
+    return 0;
+  }
+  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+#else
+  // Windows current_time() already uses QueryPerformanceCounter.
+  return current_time();
+#endif
+}
+
+// Normal input-thread diagnostics, never called by an SDK callback or
+// an emergency exit. A GUI process may have no usable stderr handle.
+static void sdrplay3_log_recovery(const char *stage, int attempt, int error)
+{
+  unsigned int gaps[2], start, generation, first[2];
+  int32_t ready[2];
+  double duration, elapsed;
+  int phase, reason;
+  FILE *logfile;
+  sdrplay3_log_fault(stage);
+  if (!sdrplay3_startup_take()) {
+    logfile = fopen("sdrplay-stream.log", "a");
+    if (logfile) {
+      fprintf(logfile, "SDRplay %s: attempt=%d error=%d startup_lock_busy=1 "
+              "phase=%d reason=%d\n", stage, attempt, error,
+              sdrplay3_startup_phase_read(),
+              (int)lir_interlocked_compare_exchange(&sdrplay3_start_reason,0,0));
+      fclose(logfile);
+    }
+    return;
+  }
+  gaps[0] = sdrplay3_acquire_gaps[0];
+  gaps[1] = sdrplay3_acquire_gaps[1];
+  // Patch 56: the callbacks write the first sample numbers and set the ready
+  // flags while they hold the startup lock; copy them under the same lock.
+  ready[0] = lir_interlocked_compare_exchange(&sdrplay3_start_ready[0], 0, 0);
+  ready[1] = lir_interlocked_compare_exchange(&sdrplay3_start_ready[1], 0, 0);
+  first[0] = sdrplay3_first_sample[0];
+  first[1] = sdrplay3_first_sample[1];
+  start = sdrplay3_start_sample;
+  generation = sdrplay3_start_generation;
+  duration = sdrplay3_start_duration;
+  elapsed = sdrplay3_elapsed_time() - sdrplay3_start_time;
+  phase = sdrplay3_startup_phase_read();
+  reason = lir_interlocked_compare_exchange(&sdrplay3_start_reason, 0, 0);
+  sdrplay3_startup_release();
+  logfile = fopen("sdrplay-stream.log", "a");
+  if (!logfile)
+    return;
+  // Patch 56: every value shared with the callbacks is read with an
+  // interlocked read or under the startup lock. The ring pointers of the
+  // callbacks and of the reader are no longer logged; samples= on the
+  // next line counts the samples each tuner's callback has written.
+  fprintf(logfile, "SDRplay %s: attempt=%d error=%d device_failure=%d "
+          "timeline_fault=%d ready=%d,%d first=%u,%u "
+          "breaks=%d USB=%d\n", stage, attempt, error,
+          (int)lir_interlocked_compare_exchange(&sdrplay3_device_failure, 0, 0),
+          (int)lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0),
+          (int)ready[0], (int)ready[1], first[0], first[1],
+          (int)sdrplay3_breaks_read(), sdrplay3_parms.usb_transfer_mode);
+  fprintf(logfile, "  acquire phase=%d reason=%d elapsed=%.3f startup=%.3f "
+          "S=%u generation=%u gaps=%u,%u resets=%u,%u wraps=%u,%u "
+          "samples=%u,%u RF_MHz=%.6f IFgain=%d LNA=%d\n",
+          phase, reason, elapsed, duration, start, generation, gaps[0], gaps[1],
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_resets[0],0,0),
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_resets[1],0,0),
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_wraps[0],0,0),
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_wraps[1],0,0),
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_samples[0],0,0),
+          (unsigned int)lir_interlocked_compare_exchange(&sdrplay3_samples[1],0,0),
+          rx_channel_params->tunerParams.rfFreq.rfHz * 1e-6,
+          rx_channel_params->tunerParams.gain.gRdB,
+          rx_channel_params->tunerParams.gain.LNAstate);
+  fclose(logfile);
 }
 
 void sdrplay3_input(void)
 {
+  int cleanup_failed = 0;
+  double last_rx_time;
+  double guard_time;
+  double restart_time = -SDRPLAY3_RESTART_GAP;
+  int32_t guard_breaks;
+  int restarts = 0;
+  double recovery_time = 0;
+  double guard_now;
+  double guard_elapsed;
+  int recovery_bad = 0;
+  int32_t guard_snapshot;
+  int got_data;
+  int broken;
+  int startup_expired;
+  int startup_logged = 0;
+  double status_time = 0;
   sdrplay_api_ErrT err;
   int local_att_counter;
   int local_nco_counter;
+  double nco_fail_time = -1;
+  double att_fail_time = -1;
+  double nco_retry_time = 0;
+  double att_retry_time = 0;
+  int nco_fail_request = 0;
+  int att_fail_request = 0;
+  int request;
   double dt1;
   double read_start_time;
   double total_reads;
@@ -3980,6 +4866,7 @@ void sdrplay3_input(void)
   int timing_loop_counter_max;
   int initial_skip_flag;
   int local_ad_overload_flag;
+  int restart_left;
 
   lir_init_event(EVENT_HWARE1_RXREADY);
 #if OSNUM == OSNUM_LINUX
@@ -4000,7 +4887,13 @@ void sdrplay3_input(void)
   if (ret != 0 || sdrplay3_parms.check != SDRPLAY3PAR_VERNR)
     goto sdrplay3_input_error_exit;
 
-  sdrplay3_cancel_flag = 1;
+  sdrplay3_store(&sdrplay3_cancel_flag, 1);
+  sdrplay3_have_next[0] = sdrplay3_have_next[1] = 0;
+  sdrplay3_wrap_at[0] = sdrplay3_wrap_at[1] = 0;
+  sdrplay3_wrap_pos[0] = sdrplay3_wrap_pos[1] = 0;
+  sdrplay3_store(&sdrplay3_start_ready[0], 0);
+  sdrplay3_store(&sdrplay3_start_ready[1], 0);
+  sdrplay3_store(&sdrplay3_timeline_fault, 0);
 
   errcod = 2601;
   load_sdrplay3_library();
@@ -4015,26 +4908,11 @@ void sdrplay3_input(void)
   if (errcod)
     goto sdrplay3_input_error_exit;
 
-  sdrplay3_set_samplerate();
-  sdrplay3_set_if_frequency();
-  sdrplay3_set_bandwidth();
-  errcod = sdrplay3_set_antenna();
+  errcod = sdrplay3_setup_device();
   if (errcod)
     goto sdrplay3_release_device;
-  if (device.hwVer == SDRPLAY3_RSPdx_ID)
-    sdrplay3_set_rspdx_hdr_mode();
-#if SDRPLAY3PAR_VERNR >= 315
-  if (device.hwVer == SDRPLAY3_RSPdxR2_ID)
-    sdrplay3_set_rspdx_hdr_mode();
-#endif
-  sdrplay3_set_rf_gain();
-  sdrplay3_set_if_gain();
-  sdrplay3_set_frequency_correction();
-  sdrplay3_set_dc_offset_correction();
-  sdrplay3_set_iq_imbalance_correction();
-  sdrplay3_set_usb_transfer_mode();
-  sdrplay3_set_notch_filters();
-  sdrplay3_set_bias_t();
+
+
 
   //sdrplay3_update_ui();
 
@@ -4043,12 +4921,15 @@ void sdrplay3_input(void)
     while (thread_status_flag[THREAD_SCREEN] != THRFLAG_ACTIVE &&
            thread_status_flag[THREAD_SCREEN] != THRFLAG_IDLE &&
            thread_status_flag[THREAD_SCREEN] != THRFLAG_SEM_WAIT) {
-      if (thread_command_flag[THREAD_SDRPLAY2_INPUT] == THRFLAG_KILL)
+      if (kill_all_flag ||
+          thread_command_flag[THREAD_SDRPLAY3_INPUT] == THRFLAG_KILL)
         goto sdrplay3_release_device;
       lir_sleep(10000);
     }
   }
 
+  sdrplay3_startup_reset();
+  sdrplay3_log_recovery("input start (54)", 0, 0);
   errcod = start_streaming();
   if (errcod)
     goto sdrplay3_release_device;
@@ -4064,17 +4945,71 @@ void sdrplay3_input(void)
   thread_status_flag[THREAD_SDRPLAY3_INPUT] = THRFLAG_ACTIVE;
   lir_status = LIR_OK;
   errcod = 0;
-  sdrplay3_cancel_flag = 0;
+  sdrplay3_start_time = sdrplay3_elapsed_time();
+  lir_interlocked_compare_exchange(&sdrplay3_cancel_flag, 1, 0);
+  last_rx_time = sdrplay3_elapsed_time();
+  guard_time = last_rx_time;
+  guard_breaks = sdrplay3_breaks_read();
+  got_data = 0;
 
   while (!kill_all_flag &&
             thread_command_flag[THREAD_SDRPLAY3_INPUT] == THRFLAG_ACTIVE) {
-    if (local_att_counter != sdr_att_counter) {
-      local_att_counter = sdr_att_counter;
-      set_sdrplay3_att();
+    // Tune first: set_sdrplay3_att() picks the LNA table from the tuned
+    // frequency, so the gain is set again after every accepted retune.
+    // A change the SDK refused is tried again every 50 ms for one
+    // second (a time, not a count of blocks: the block rate depends on
+    // the sampling rate), so the radio follows Linrad.
+    // The request number is read before the SDK call: a change made
+    // while the SDK is busy is applied with the next block.
+    if (local_nco_counter != sdr_nco_counter &&
+                                       sdrplay3_elapsed_time() >= nco_retry_time) {
+      request = sdr_nco_counter;
+      if (kill_all_flag)
+        goto sdrplay3_stop_streaming;
+      if (set_sdrplay3_frequency() == 0) {
+        local_nco_counter = request;
+        nco_fail_time = -1;
+        sdrplay3_log_recovery("frequency accepted", restarts, 0);
+        // The gain is set again for the new frequency: a new request.
+        // A refused retune keeps the old frequency, so a pending gain
+        // request keeps its retry time.
+        local_att_counter = sdr_att_counter - 1;
+        att_fail_time = -1;
+      } else {
+        // Each request gets its own retry time.
+        if (nco_fail_time < 0 || nco_fail_request != request) {
+          nco_fail_time = sdrplay3_elapsed_time();
+          nco_fail_request = request;
+        }
+        nco_retry_time = sdrplay3_elapsed_time() + SDRPLAY3_UPDATE_RETRY_STEP;
+        if (sdrplay3_elapsed_time() - nco_fail_time > SDRPLAY3_UPDATE_RETRY_TIME) {
+          wg_error("SDRplay did not accept the new frequency", WGERR_HWARE);
+          local_nco_counter = request;
+          nco_fail_time = -1;
+        }
+      }
     }
-    if (local_nco_counter != sdr_nco_counter) {
-      local_nco_counter = sdr_nco_counter;
-      set_sdrplay3_frequency();
+    if (local_att_counter != sdr_att_counter &&
+                                       sdrplay3_elapsed_time() >= att_retry_time) {
+      request = sdr_att_counter;
+      if (kill_all_flag)
+        goto sdrplay3_stop_streaming;
+      if (set_sdrplay3_att() == 0) {
+        local_att_counter = request;
+        att_fail_time = -1;
+        sdrplay3_log_recovery("gain accepted", restarts, 0);
+      } else {
+        if (att_fail_time < 0 || att_fail_request != request) {
+          att_fail_time = sdrplay3_elapsed_time();
+          att_fail_request = request;
+        }
+        att_retry_time = sdrplay3_elapsed_time() + SDRPLAY3_UPDATE_RETRY_STEP;
+        if (sdrplay3_elapsed_time() - att_fail_time > SDRPLAY3_UPDATE_RETRY_TIME) {
+          wg_error("SDRplay did not accept the new gain", WGERR_HWARE);
+          local_att_counter = request;
+          att_fail_time = -1;
+        }
+      }
     }
     if (local_ad_overload_flag != ad_overload_flag) {
       if (ad_overload_flag) {
@@ -4084,12 +5019,109 @@ void sdrplay3_input(void)
       }
       local_ad_overload_flag = ad_overload_flag;
     }
-    lir_await_event(EVENT_HWARE1_RXREADY);
+    // Stream guard: wait at most 200 ms, so a stream that stopped or
+    // delivers damaged samples is started again instead of waiting forever.
+    if (lir_await_event_timeout(EVENT_HWARE1_RXREADY, 200)) {
+      last_rx_time = sdrplay3_elapsed_time();
+      got_data = 1;
+    }
     if (kill_all_flag)
       goto sdrplay3_stop_streaming;
+    // Validate startup origins before evaluating the recovery budget.
+    sdrplay3_timeline_ready();
+    startup_expired = sdrplay3_startup_expired();
+    broken = lir_interlocked_compare_exchange(&sdrplay3_device_failure, 0, 0) ||
+             lir_interlocked_compare_exchange(&sdrplay3_timeline_fault, 0, 0);
+    if (!startup_logged && sdrplay3_startup_phase_read() == 2) {
+      sdrplay3_log_recovery("startup complete", restarts, 0);
+      startup_logged = 1;
+    }
+    if (sdrplay3_elapsed_time() - status_time >= 30.0) {
+      sdrplay3_log_recovery("status", restarts, 0);
+      status_time = sdrplay3_elapsed_time();
+    }
+    guard_now = sdrplay3_elapsed_time();
+    guard_elapsed = guard_now - guard_time;
+    // Remember a failure even when it precedes the next interval decision.
+    if (broken || guard_now - last_rx_time > SDRPLAY3_NO_DATA_TIME) {
+      recovery_time = 0;
+      recovery_bad = 1;
+    }
+    if (guard_elapsed >= 1.0) {
+      guard_snapshot = sdrplay3_breaks_read();
+      // Unsigned: the counter may wrap. One snapshot for the whole window.
+      if ((uint32_t)guard_snapshot - (uint32_t)guard_breaks >= SDRPLAY3_BREAKS_LIMIT)
+        broken = 1;
+      if (!recovery_bad && !broken && got_data &&
+          guard_snapshot == guard_breaks &&
+          guard_elapsed <= SDRPLAY3_GUARD_MAX_GAP) {
+        recovery_time += guard_elapsed;
+        if (recovery_time >= SDRPLAY3_RECOVERY_TIME) {
+          restarts = 0;
+          recovery_time = SDRPLAY3_RECOVERY_TIME;
+        }
+      } else {
+        recovery_time = 0;
+      }
+      guard_breaks = guard_snapshot;
+      guard_time = guard_now;
+      got_data = 0;
+      recovery_bad = 0;
+    }
+    if ((broken || sdrplay3_elapsed_time() - last_rx_time > SDRPLAY3_NO_DATA_TIME) &&
+        sdrplay3_elapsed_time() - restart_time >= SDRPLAY3_RESTART_GAP) {
+      sdrplay3_log_recovery(startup_expired ? "startup timeout" : "guard", restarts, 0);
+      if (restarts >= SDRPLAY3_RESTARTS_MAX) {
+        errcod = 2697;
+        goto sdrplay3_stop_streaming;
+      }
+      restarts++;
+      restart_time = sdrplay3_elapsed_time();
+      if (kill_all_flag)
+        goto sdrplay3_stop_streaming;
+      wg_error(lir_interlocked_compare_exchange(&sdrplay3_device_failure, 0, 0) ? "SDRplay device failure - stream restarted"
+               : startup_expired ? "SDRplay startup timeout - stream restarted"
+               : broken ? "SDRplay sample timeline lost - stream restarted"
+                        : "No SDRplay samples - stream restarted", WGERR_HWARE);
+      errcod = sdrplay3_restart_stream(&restart_left);
+      // A failed restart is reported as 2697 (what the user can do about
+      // it), not as the API call that failed.
+      if (errcod) {
+        sdrplay3_log_recovery("restart failed", restarts, errcod);
+        // Uninit, ReleaseDevice or Close failed: the SDRplay service does
+        // not respond.
+        if (errcod == 2691 || errcod == 2693 || errcod == 2695)
+          cleanup_failed = 1;
+        errcod = 2697;
+        if (restart_left == SDRPLAY3_RESTART_STREAMING)
+          goto sdrplay3_stop_streaming;
+        if (restart_left == SDRPLAY3_RESTART_SELECTED)
+          goto sdrplay3_release_device;
+        if (restart_left == SDRPLAY3_RESTART_OPENED)
+          goto sdrplay3_close_api;
+        goto sdrplay3_unload_library;
+      }
+      // Init and set_rx2_settings() put the tuners back on the settings
+      // in the device parameters, not on the current ones: tune and set
+      // the gain again, as after the first start.
+      local_nco_counter = sdr_nco_counter - 1;
+      local_att_counter = sdr_att_counter - 1;
+      nco_fail_time = -1;
+      att_fail_time = -1;
+      nco_retry_time = 0;
+      att_retry_time = 0;
+      startup_logged = 0;
+      last_rx_time = sdrplay3_elapsed_time();
+      guard_time = last_rx_time;
+      guard_breaks = sdrplay3_breaks_read();
+      got_data = 0;
+      recovery_time = 0;
+      recovery_bad = 0;
+      continue;
+    }
 
     if (!(device.hwVer == SDRPLAY3_RSPduo_ID && device.tuner == sdrplay_api_Tuner_Both)) {
-      while (!kill_all_flag &&
+      while (!kill_all_flag && sdrplay3_timeline_ready() &&
  ((timf1p_sdr-timf1p_pa+timf1_bytes) & timf1_bytemask) >= snd[RXAD].block_bytes) {
 #include "input_speed.c"
         finish_rx_read();
@@ -4097,7 +5129,7 @@ void sdrplay3_input(void)
           goto sdrplay3_stop_streaming;
       }
     } else {
-      while (!kill_all_flag &&
+      while (!kill_all_flag && sdrplay3_timeline_ready() &&
  ((timf1p_sdr-timf1p_pa+timf1_bytes) & timf1_bytemask) >= snd[RXAD].block_bytes &&
  ((timf1p_sdr2-timf1p_pa+timf1_bytes) & timf1_bytemask) >= snd[RXAD].block_bytes) {
 #include "input_speed.c"
@@ -4108,23 +5140,37 @@ void sdrplay3_input(void)
     }
   }
 
+// Always release the device, also when Uninit fails, so the SDRplay
+// service does not keep it. Report the first error only.
 sdrplay3_stop_streaming:
+  sdrplay3_log_recovery("stream stop", restarts, errcod);
+  // No stream is current from now on: late events of this one (its SDK
+  // thread may survive a failed Uninit) are ignored until the next Init.
+  // Cleared before the wait (compare-exchange for its full memory
+  // barrier): an event callback either sees 0 or is waited for.
+  sdrplay3_store(&sdrplay3_stream_no, 0);
+  sdrplay3_stop_callbacks();
+  sdrplay3_log_fault("stop drained");
   err = sdrplay_api_Uninit(device.dev);
-  if (err != sdrplay_api_Success) {
-    lirerr(2691);
-    goto sdrplay3_close_api;
-  }
+  if (err != sdrplay_api_Success) cleanup_failed = 1;
+  if (err != sdrplay_api_Success && errcod == 0)
+    errcod = 2691;
 sdrplay3_release_device:
   err = sdrplay_api_ReleaseDevice(&device);
-  if (err != sdrplay_api_Success) {
-    lirerr(2693);
-    goto sdrplay3_close_api;
-  }
+  if (err != sdrplay_api_Success) cleanup_failed = 1;
+  if (err != sdrplay_api_Success && errcod == 0)
+    errcod = 2693;
 sdrplay3_close_api:
   err = sdrplay_api_Close();
   sdrplay3_status &= ~sdrplay3_API_Opened_Flag;
-  if (err != sdrplay_api_Success)
-    lirerr(2695);
+  if (err != sdrplay_api_Success) cleanup_failed = 1;
+  if (err != sdrplay_api_Success && errcod == 0)
+    errcod = 2695;
+// SDK threads may still run after a failed cleanup: keep their code mapped,
+// also through later starts (unload_library() checks the flag).
+sdrplay3_unload_library:
+  if (cleanup_failed)
+    sdrplay3_keep_library = 1;
   unload_library();
 sdrplay3_input_error_exit:
   sdr = -1;

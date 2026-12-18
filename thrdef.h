@@ -198,8 +198,9 @@ INLINE int32_t lir_interlocked_compare_exchange(int32_t volatile *target, int32_
 #if OSNUM == OSNUM_WINDOWS
 	return InterlockedCompareExchange((LONG*)target, newvalue, comparand);
 #else
-	// gcc equivalent on Linux: 
-	return __sync_val_compare_and_swap(target, newvalue, comparand);
+	// gcc equivalent on Linux. The builtin takes (ptr, oldval, newval):
+	// write newvalue if *target equals comparand.
+	return __sync_val_compare_and_swap(target, comparand, newvalue);
 #endif
 }
 

@@ -246,7 +246,11 @@ if(dmp3)
   long double xl = 1.0L / 3.0L;
   double xd=xl;
   float xf=xd;
-  fprintf(dmp3,"long double %.22Lf\n", xl);
+// %Lf is wrong on Windows (msvcrt printf reads a long double as
+// double, MinGW passes 80 bits). Print the value rounded to double
+// and what long double has beyond that, with plain double formats.
+  fprintf(dmp3,"long double %.22f %+.6e\n", (double)xl,
+                                     (double)(xl-(long double)(double)xl));
   xd=xl;
   xf=xd;
   fprintf(dmp3,"double      %.22f\n", xd);
@@ -2400,6 +2404,18 @@ switch(ui.rx_addev_no)
 
   case AIRSPYHF_DEVICE_CODE:
   sdrnam=airspyhf_name_string;
+  break;
+
+  case CLOUDIQ_DEVICE_CODE:
+  sdrnam=cloudiq_name_string;
+  break;
+
+  case SDRPLAY2_DEVICE_CODE:
+  sdrnam=sdrplay2_name_string;
+  break;
+
+  case SDRPLAY3_DEVICE_CODE:
+  sdrnam=sdrplay3_name_string;
   break;
 
   case DISABLED_DEVICE_CODE:

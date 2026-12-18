@@ -340,6 +340,7 @@ dasync_time=current_time();
 daspeed_time=dasync_time;
 if(!blocking)
   {
+  pa_rxda_block();
   allow_audio=TRUE;
   daout_px=0;
   daout_pa=0;
@@ -366,6 +367,7 @@ await_narrowband_processing:;
   daout_py=0;
   snd[RXDA].min_valid_frames=snd[RXDA].tot_frames;
   min_daout_samps=baseband_size;
+  pa_rxda_unblock();
   }
 if(da_start_bytes == -1)
   {
@@ -817,6 +819,8 @@ if(thread_command_flag[THREAD_RX_OUTPUT] != THRFLAG_IDLE)
   lirerr(333412);
   goto exit2;
   }
+// IDLE also promises that an in-flight PortAudio copy has finished.
+if(!blocking)pa_rxda_block();
 thread_status_flag[THREAD_RX_OUTPUT] = THRFLAG_IDLE;
 if(!blocking)
   {
@@ -858,13 +862,18 @@ else
       }  
     }
   }
-while(thread_command_flag[THREAD_RX_OUTPUT] == THRFLAG_IDLE)
+// Decide on the command read by the wait loop. A second read could see a new
+// IDLE from the baseband reset and end this thread: no audio, and the next
+// reset waits for this thread for ever.
   {
-  lir_sleep(10000);
-  if(kill_all_flag ||
-            thread_command_flag[THREAD_RX_OUTPUT] == THRFLAG_KILL)goto exit2;
+  int command;
+  while((command=thread_command_flag[THREAD_RX_OUTPUT]) == THRFLAG_IDLE)
+    {
+    lir_sleep(10000);
+    if(kill_all_flag)goto exit2;
+    }
+  if(command != THRFLAG_ACTIVE)goto exit2;
   }
-if(thread_command_flag[THREAD_RX_OUTPUT] != THRFLAG_ACTIVE)goto exit2;
 if(!blocking)
   {
   if(ui.rx_dadev_no != DISABLED_DEVICE_CODE)
@@ -945,6 +954,7 @@ run:;
 exit2:;
 if(!blocking)
   {
+  pa_rxda_block();
   if(rx_audio_out != -1  && ui.rx_dadev_no != DISABLED_DEVICE_CODE)
     {
     sys_func(THRFLAG_CLOSE_RX_SNDOUT);

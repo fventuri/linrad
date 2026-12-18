@@ -103,6 +103,7 @@ while( ((timf2_pn2-timf2_pb+timf2_size)&timf2_mask) > timf2_blockpower_block)
         {
         t1+=(float)timf2_shi[i  ]*(float)timf2_shi[i  ]+
             (float)timf2_shi[i+1]*(float)timf2_shi[i+1];
+        i=(i+4)&timf2_mask;
         }
       }
     timf2_blockpower[timf2_blockpower_pa]=t1;
@@ -129,6 +130,7 @@ while( ((timf2_pn2-timf2_pb+timf2_size)&timf2_mask) > timf2_blockpower_block)
             (float)timf2_shi[i+1]*(float)timf2_shi[i+1];
         t2+=(float)timf2_shi[i+2]*(float)timf2_shi[i+2]+
             (float)timf2_shi[i+3]*(float)timf2_shi[i+3];
+        i=(i+8)&timf2_mask;
         }
       }
     timf2_blockpower[2*timf2_blockpower_pa  ]=t1;
@@ -1448,8 +1450,11 @@ if(fft1_ref != -1 && first_keypress == 1 && ui.autostart >= 'A' && ui.autostart 
     if(bg_update_filter != local_bg_update_filter)
       {
       local_bg_update_filter=bg_update_filter;
+      pause_thread(THREAD_SCREEN);
       make_bg_filter();
       if(kill_all_flag) goto wcw_error_exit;
+      resume_thread(THREAD_SCREEN);
+      sc[SC_METER_MOUSE]++;
       make_modepar_file(GRAPHTYPE_BG);
       mg_clear_flag=TRUE;
       }        
@@ -1566,7 +1571,29 @@ mouse_x:;
   if(local_baseb_reset_counter!=baseb_reset_counter)
     {
 do_baseb_reset:;
+    net_baseband_block();
     local_baseb_reset_counter=baseb_reset_counter;
+// The RX output thread may have been resumed just before (THRFLAG_ACTIVE
+// below, after the output start) and still be on its way out of the idle
+// wait: its THRFLAG_IDLE is then the old one and would be taken as the
+// answer to the IDLE written here. Wait (at most 2 s, measured with
+// current_time(): lir_sleep(500) is Sleep(0) under Windows) until it has
+// left idle.
+    {
+    double rxout_wait_start;
+    rxout_wait_start=lir_monotonic_time();
+    while(thread_command_flag[THREAD_RX_OUTPUT] == THRFLAG_ACTIVE &&
+          thread_status_flag[THREAD_RX_OUTPUT] == THRFLAG_IDLE &&
+          lir_monotonic_time()-rxout_wait_start < 2.)
+      {
+      lir_sleep(1000);
+      if(thread_command_flag[THREAD_NARROWBAND_DSP] == THRFLAG_KILL)
+                                                         goto wcw_error_exit;
+      }
+    if(thread_command_flag[THREAD_RX_OUTPUT] == THRFLAG_ACTIVE &&
+       thread_status_flag[THREAD_RX_OUTPUT] == THRFLAG_IDLE)
+      lir_fatal_error(884321);
+    }
     thread_command_flag[THREAD_FFT3]=THRFLAG_IDLE;
     thread_command_flag[THREAD_MIX2]=THRFLAG_IDLE;
     thread_command_flag[THREAD_RX_OUTPUT]=THRFLAG_IDLE;
@@ -1585,6 +1612,15 @@ do_baseb_reset:;
           (((ui.use_alsa&PORTAUDIO_RX_OUT) == 0) &&
           thread_status_flag[THREAD_BLOCKING_RXOUT] != THRFLAG_IDLE))
       {
+// A thread that read ACTIVE just before the IDLE above may have gone to
+// wait for its event after the checks above, and nobody else posts it
+// while we wait here: post it again.
+      if(thread_status_flag[THREAD_FFT3] == THRFLAG_SEM_WAIT)
+                                            lir_set_event(EVENT_FFT3);
+      if(thread_status_flag[THREAD_MIX2] == THRFLAG_SEM_WAIT)
+                                            lir_set_event(EVENT_MIX2);
+      if(thread_status_flag[THREAD_RX_OUTPUT] == THRFLAG_SEM_WAIT)
+                                            lir_set_event(EVENT_BASEB);
       i++;
       lir_sleep(500);
       if(thread_command_flag[THREAD_NARROWBAND_DSP] == THRFLAG_KILL)
@@ -1644,6 +1680,7 @@ do_baseb_reset:;
       basebraw_test_cnt1=0;
       basebraw_test_cnt2=0;
       basebraw_test_cnt3=0;
+      net_baseband_unblock();
       da_resample_ratio=genparm[DA_OUTPUT_SPEED]/baseband_sampling_speed;
       new_da_resample_ratio=da_resample_ratio;
       for(i=0; i<genparm[MIX1_NO_OF_CHANNELS]; i++)
@@ -1665,6 +1702,10 @@ do_baseb_reset:;
         {
         i++;
         lir_sleep(100);
+// A thread that was killed meanwhile never reaches THRFLAG_SEM_WAIT.
+        if(kill_all_flag ||
+           thread_command_flag[THREAD_NARROWBAND_DSP] == THRFLAG_KILL)
+                                                         goto wcw_error_exit;
         }
       goto narend;
       }

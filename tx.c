@@ -415,7 +415,7 @@ switch(tx_disk_mode)
       }
     lir_tx_dawrite((char*)&rdbuf2[txout_px]);
     txout_px=(txout_px+blksize)&bufmask;
-    i=fread(&rdbuf2[txout_pa], snd[TXDA].block_bytes, 1, txfile);
+    i=fread(&rdbuf2[txout_pa], 1, snd[TXDA].block_bytes, txfile);
     if(i!=snd[TXDA].block_bytes)
       {
       i/=2;
@@ -425,8 +425,8 @@ switch(tx_disk_mode)
         i++;
         }
       fsetpos(txfile,&file_startpos);
-      txout_pa=(txout_pa+blksize)&bufmask;
-      }    
+      }
+    txout_pa=(txout_pa+blksize)&bufmask;
     test_keyboard();
     }
   break;

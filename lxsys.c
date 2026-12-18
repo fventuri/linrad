@@ -20,6 +20,9 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE 
 // OR OTHER DEALINGS IN THE SOFTWARE.
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "osnum.h"
 #if DARWIN == 1
 #include <mach/machine.h>
@@ -54,6 +57,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <pthread.h>
+#include <time.h>
 #include <sched.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -412,10 +416,34 @@ return (double)(ii1+ii2)/tickspersec;
 #endif
 }
 
+// Set during event initialization, before any thread waits on the event.
+static clockid_t lir_event_clock[MAX_LIREVENT];
+
 void lir_init_event(int i)
 {
+#if defined(__linux__)
+pthread_condattr_t attr;
+int rc;
+#endif
 pthread_mutex_init(&lir_event_mutex[i],NULL);
 lir_event_flag[i]=FALSE;
+lir_event_clock[i]=CLOCK_REALTIME;
+#if defined(__linux__)
+// A wall-clock correction must not change the hardware wait interval.
+// Fall back to the default clock if monotonic attributes are unavailable.
+rc=pthread_condattr_init(&attr);
+if(rc == 0)
+  {
+  rc=pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
+  if(rc == 0)
+    {
+    rc=pthread_cond_init(&lir_event_cond[i],&attr);
+    if(rc == 0)lir_event_clock[i]=CLOCK_MONOTONIC;
+    }
+  pthread_condattr_destroy(&attr);
+  if(rc == 0)return;
+  }
+#endif
 pthread_cond_init(&lir_event_cond[i], NULL);
 }
 
@@ -438,12 +466,41 @@ pthread_mutex_unlock(&lir_event_mutex[no]);
 void lir_await_event(int no)
 {
 while(pthread_mutex_lock(&lir_event_mutex[no]) != 0)lir_sleep(10);
-if(lir_event_flag[no] != TRUE)
+// pthread_cond_wait() may return without a signal (POSIX allows it): wait
+// until the event is really set.
+while(lir_event_flag[no] != TRUE)
   {
   pthread_cond_wait(&lir_event_cond[no], &lir_event_mutex[no]);
   }
 lir_event_flag[no]=FALSE;
 while(pthread_mutex_unlock(&lir_event_mutex[no]) != 0)lir_sleep(10);
+}
+
+// Like lir_await_event(), but gives up after ms milliseconds.
+// Returns 1 when the event was set (it is cleared), 0 after the time.
+int lir_await_event_timeout(int no, int ms)
+{
+struct timespec deadline;
+int ready;
+clock_gettime(lir_event_clock[no], &deadline);
+deadline.tv_sec+=ms/1000;
+deadline.tv_nsec+=(long)(ms%1000)*1000000L;
+if(deadline.tv_nsec >= 1000000000L)
+  {
+  deadline.tv_nsec-=1000000000L;
+  deadline.tv_sec++;
+  }
+while(pthread_mutex_lock(&lir_event_mutex[no]) != 0)lir_sleep(10);
+// A wakeup without a signal returns 0 and the loop waits again.
+while(lir_event_flag[no] != TRUE)
+  {
+  if(pthread_cond_timedwait(&lir_event_cond[no], &lir_event_mutex[no],
+                                                       &deadline) != 0)break;
+  }
+ready=(lir_event_flag[no] == TRUE);
+lir_event_flag[no]=FALSE;
+while(pthread_mutex_unlock(&lir_event_mutex[no]) != 0)lir_sleep(10);
+return ready;
 }
 
 float lir_noisegen(int level) 
@@ -731,13 +788,41 @@ void win_global_uiparms(int n)
 // Dummy routine. Not used under Linux.
 }
 
+// Thread slots remain joinable until the operating system confirms exit.
+static char lir_thread_joinable[THREAD_MAX];
+static void lir_join_thread(int no,int bounded);
+static volatile char lir_thread_returned[THREAD_MAX];
+static int lir_thread_number[THREAD_MAX];
+
+static void *lir_thread_start(void *arg)
+{
+int no;
+no=*(int*)arg;
+thread_routine[no]();
+lir_thread_returned[no]=TRUE;
+return NULL;
+}
+
 void linrad_thread_create(int no)
 {
+if(lir_thread_joinable[no])lir_join_thread(no,TRUE);
 thread_status_flag[no]=THRFLAG_INIT;
 thread_command_flag[no]=THRFLAG_ACTIVE;
 lir_sched_yield();
 lir_sleep(200000);
-pthread_create(&thread_identifier[no],NULL,(void*)thread_routine[no], NULL);
+lir_thread_returned[no]=FALSE;
+lir_thread_number[no]=no;
+if(pthread_create(&thread_identifier[no],NULL,lir_thread_start,
+                                         &lir_thread_number[no]) == 0)
+  {
+  lir_thread_joinable[no]=TRUE;
+  }
+else
+  {
+  thread_command_flag[no]=THRFLAG_NOT_ACTIVE;
+  thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+  lir_fatal_error(9871201);
+  }
 threads_running=TRUE;
 lir_sched_yield();
 }
@@ -825,12 +910,48 @@ gettimeofday(&tim,NULL);
 return tim.tv_sec;
 }
 
+static void lir_join_thread(int no,int bounded)
+{
+int result;
+#if defined(__linux__)
+double deadline;
+#endif
+if(!lir_thread_joinable[no])return;
+#if defined(__linux__)
+// A returned thread function is insufficient: TLS destructors can still
+// be running. Only the operating system can confirm the join.
+deadline=bounded ? lir_monotonic_time()+2. : 0;
+for(;;)
+  {
+  result=pthread_tryjoin_np(thread_identifier[no],0);
+  if(result == 0)break;
+  if(!bounded && (kill_all_flag ||
+     lir_thread_returned[no] ||
+     thread_command_flag[no] == THRFLAG_NOT_ACTIVE ||
+     thread_command_flag[no] == THRFLAG_KILL))
+    {
+    bounded=TRUE;
+    deadline=lir_monotonic_time()+2.;
+    }
+  if(result != EBUSY || (bounded && lir_monotonic_time() >= deadline))
+    lir_fatal_error(9871202);
+  lir_sleep(1000);
+  }
+#else
+// Other Unix targets keep the blocking OS join, never detach a live slot.
+(void)bounded;
+result=pthread_join(thread_identifier[no],0);
+if(result != 0)lir_fatal_error(9871202);
+#endif
+lir_thread_joinable[no]=FALSE;
+thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+}
+
 void lir_join(int no)
 {
-lir_sched_yield();
-if(thread_command_flag[no]==THRFLAG_NOT_ACTIVE)return;
-pthread_join(thread_identifier[no],0);
-thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+lir_join_thread(no,kill_all_flag ||
+  thread_command_flag[no] == THRFLAG_NOT_ACTIVE ||
+  thread_command_flag[no] == THRFLAG_KILL);
 }
 
 void lir_sleep(int us)

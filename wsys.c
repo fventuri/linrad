@@ -139,6 +139,13 @@ WaitForSingleObject(lir_event[no], INFINITE);
 // therefore it does not need to be reset manually.
 }
 
+// Like lir_await_event(), but gives up after ms milliseconds.
+// Returns 1 when the event was set (auto-reset: it is cleared), 0 after the time.
+int lir_await_event_timeout(int no, int ms)
+{
+return WaitForSingleObject(lir_event[no], (DWORD)ms) == WAIT_OBJECT_0;
+}
+
 void lir_sync(void)
 {
 // This routine is called to force a write to the hard disk under Linux.
@@ -455,14 +462,22 @@ void lir_sleep(int us)
 Sleep(us/1000);
 }
 
+static void lir_join_thread(int no,int bounded);
+
 void linrad_thread_create(int no)
 {
+if(thread_identifier[no] != NULL)lir_join_thread(no,TRUE);
 thread_status_flag[no]=THRFLAG_INIT;
 thread_command_flag[no]=THRFLAG_ACTIVE;
 lir_sleep(20000);
 thread_identifier[no]=CreateThread(NULL, 0, 
                                       thread_routines[no], NULL, 0, NULL);
-if(thread_identifier[no] == NULL)lirerr(9871201);
+if(thread_identifier[no] == NULL)
+  {
+  thread_command_flag[no]=THRFLAG_NOT_ACTIVE;
+  thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+  lir_fatal_error(9871201);
+  }
 }
 
 double current_time(void)
@@ -512,11 +527,37 @@ else
   }
 }
 
+static void lir_join_thread(int no,int bounded)
+{
+DWORD result;
+double deadline;
+if(thread_identifier[no] == NULL)return;
+deadline=bounded ? lir_monotonic_time()+2. : 0;
+for(;;)
+  {
+  result=WaitForSingleObject(thread_identifier[no],100);
+  if(result == WAIT_OBJECT_0)break;
+  if(!bounded && (kill_all_flag ||
+     thread_status_flag[no] == THRFLAG_RETURNED ||
+     thread_command_flag[no] == THRFLAG_NOT_ACTIVE ||
+     thread_command_flag[no] == THRFLAG_KILL))
+    {
+    bounded=TRUE;
+    deadline=lir_monotonic_time()+2.;
+    }
+  if(result != WAIT_TIMEOUT || (bounded && lir_monotonic_time() >= deadline))
+    lir_fatal_error(9871202);
+  }
+if(!CloseHandle(thread_identifier[no]))lir_fatal_error(9871202);
+thread_identifier[no]=NULL;
+thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+}
+
 void lir_join(int no)
 {
-if(thread_command_flag[no]==THRFLAG_NOT_ACTIVE)return;
-WaitForSingleObject(thread_identifier[no],INFINITE);
-thread_status_flag[no]=THRFLAG_NOT_ACTIVE;
+lir_join_thread(no,kill_all_flag ||
+  thread_command_flag[no] == THRFLAG_NOT_ACTIVE ||
+  thread_command_flag[no] == THRFLAG_KILL);
 }
 
 // *************************************************************

@@ -1449,7 +1449,10 @@ close_perseus();
 perseus_init_error_exit:;
 input_wait_flag=FALSE;
 thread_status_flag[THREAD_PERSEUS_INPUT]=THRFLAG_RETURNED;
-while(thread_command_flag[THREAD_PERSEUS_INPUT] != THRFLAG_KILL)
+// linrad_thread_stop_and_join() writes THRFLAG_NOT_ACTIVE once it sees
+// THRFLAG_RETURNED, maybe before this check.
+while(thread_command_flag[THREAD_PERSEUS_INPUT] != THRFLAG_KILL &&
+      thread_command_flag[THREAD_PERSEUS_INPUT] != THRFLAG_NOT_ACTIVE)
   {
   lir_sleep(10000);
   }

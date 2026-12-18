@@ -1017,8 +1017,8 @@ while(!kill_all_flag &&
   if(kill_all_flag)goto airspy_error_exit;
   if(airspy.channels == 1)
     {
-    while (!kill_all_flag && ((timf1p_pa-timf1p_sdr+timf1_bytes)&
-                                    timf1_bytemask)>snd[RXAD].block_bytes)
+    while (!kill_all_flag && ((timf1p_sdr-timf1p_pa+timf1_bytes)&
+                                    timf1_bytemask)>=snd[RXAD].block_bytes)
       {
 #include "input_speed.c"
       finish_rx_read();
@@ -1027,10 +1027,10 @@ while(!kill_all_flag &&
     }
   else   
     {  
-    while (!kill_all_flag && ((timf1p_pa-timf1p_sdr+timf1_bytes)&
-                                    timf1_bytemask)>snd[RXAD].block_bytes &&
-                             ((timf1p_pa-timf1p_sdr2+timf1_bytes)&
-                                        timf1_bytemask)>snd[RXAD].block_bytes)
+    while (!kill_all_flag && ((timf1p_sdr-timf1p_pa+timf1_bytes)&
+                                    timf1_bytemask)>=snd[RXAD].block_bytes &&
+                             ((timf1p_sdr2-timf1p_pa+timf1_bytes)&
+                                        timf1_bytemask)>=snd[RXAD].block_bytes)
       {
 #include "input_speed.c"
       finish_rx_read();

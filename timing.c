@@ -358,10 +358,12 @@ lir_text(0,line,"Amplitude margins (dB)");
 }
 
 
+static int ad_speed_errlen;
+
 void show_timing_info(void)
 {
 char s[80];
-int k, n, line;
+int i, k, n, line;
 float t1;
 update_snd(RXDA);
 k=(screen_last_line+1)*text_height;
@@ -376,8 +378,23 @@ if(!audio_dump_flag && ui.rx_addev_no != NETWORK_DEVICE_CODE)
       sprintf(s,"RX A/D SPEED ERROR: %dHz (nominal %dHz)",
                                     (int)(measured_ad_speed),ui.rx_ad_speed);
       wg_error(s,WGERR_ADSPEED);
+      i=0;
+      while(s[i]!=0)i++;
+      if(i > ad_speed_errlen)ad_speed_errlen=i;
       }
     }  
+  else
+    {
+// The speed is within 1% again. Erase the old message.
+// wg_error() right-aligns the text, so blanks of the same length cover it.
+    if(ad_speed_errlen != 0)
+      {
+      for(i=0; i<ad_speed_errlen; i++)s[i]=' ';
+      s[i]=0;
+      wg_error(s,WGERR_ADSPEED);
+      ad_speed_errlen=0;
+      }
+    }
   }
 if(!timinfo_flag)return;  
 hide_mouse(0,26*text_width,n,k);

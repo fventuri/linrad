@@ -179,8 +179,11 @@ iir5[0].c3=iir5_c3(fq);
 iir5[0].c4=iir5_c4(fq);
 }
 
+void coh_agc_replay_reset(void);
+
 void clear_baseb_arrays(int nn,int k)
 {
+coh_agc_replay_reset();
 memset(&baseb_raw[2*nn],0,2*k*sizeof(float));
 memset(&baseb_raw_orthog[2*nn],0,2*k*sizeof(float));
 if(fft1_correlation_flag > 1)
@@ -419,6 +422,7 @@ if(bg.fft_avgnum <1)bg.fft_avgnum=1;
 
 void clear_agc(void)
 {
+coh_agc_replay_reset();
 // The AGC attack is operated from two series connected low pass filters.
 // followed by a peak detector.
 // The AGC is in mix2.c
@@ -556,10 +560,57 @@ for(i=0; i<points[0]; i++)
 return(TRUE);
 }
 
+// The narrowband owner also reaches this path before do_baseb_reset.
+// A previous pause owned by that same thread is valid; do not resume it
+// merely to request another pause. ACTIVE must use the fresh-ack protocol.
+static void baseband_pause_worker(int no)
+{
+double deadline;
+if(thread_command_flag[no] == THRFLAG_NOT_ACTIVE ||
+   thread_status_flag[no] == THRFLAG_RETURNED)return;
+if(thread_command_flag[no] != THRFLAG_IDLE)
+  {
+  pause_thread(no);
+  return;
+  }
+deadline=lir_monotonic_time()+3.;
+while(thread_status_flag[no] != THRFLAG_IDLE)
+  {
+  if(kill_all_flag || lir_monotonic_time() >= deadline)
+    lir_fatal_error(2699);
+  if(thread_status_flag[no] == THRFLAG_SEM_WAIT && thread_waitsem[no] >= 0)
+    lir_set_event(thread_waitsem[no]);
+  lir_sleep(1000);
+  }
+}
+
+static void baseband_prepare_rebuild(void)
+{
+double deadline;
+pa_rxda_block();
+net_baseband_block();
+// Upstream must stop while its downstream can still finish pending work.
+baseband_pause_worker(THREAD_FFT3);
+baseband_pause_worker(THREAD_MIX2);
+baseband_pause_worker(THREAD_RX_OUTPUT);
+// RX_OUTPUT publishes its own IDLE before its blocking helper is idle.
+deadline=lir_monotonic_time()+3.;
+while(thread_command_flag[THREAD_BLOCKING_RXOUT] != THRFLAG_NOT_ACTIVE &&
+      thread_status_flag[THREAD_BLOCKING_RXOUT] != THRFLAG_RETURNED &&
+      thread_status_flag[THREAD_BLOCKING_RXOUT] != THRFLAG_IDLE)
+  {
+  if(kill_all_flag || lir_monotonic_time() >= deadline)
+    lir_fatal_error(2699);
+  lir_set_event(EVENT_BLOCKING_RXOUT);
+  lir_sleep(1000);
+  }
+}
+
 void init_basebmem(void)
 {
 float t1, t2;
 int i, k, clr_size;
+baseband_prepare_rebuild();
 // Sampling rate for baseband has changed.
 // Set flag to flush old data and reinit output.
 reinit_baseb=FALSE;
@@ -1308,6 +1359,7 @@ if(k > 2)
   if((int)mix2.size != 2*fft3_size/k || 
      (reinit_baseb && mouse_active_flag==0))
     {
+    baseband_prepare_rebuild();
     mix2.size=2*fft3_size/k;
     init_basebmem();
     if(kill_all_flag)return;
@@ -1320,6 +1372,7 @@ else
   if((int)mix2.size != fft3_size ||
      (reinit_baseb && mouse_active_flag==0))
     {
+    baseband_prepare_rebuild();
     mix2.size=fft3_size;
     init_basebmem();
     if(kill_all_flag)return;
@@ -1597,9 +1650,10 @@ while(fabs(basebraw_fir[k]) < t1 && k < fft3_size)
   {
   k++;
   }
+if(k < 1)k=1;
 j=k;
 basebraw_fir_pts=0;
-while(k <= fft3_size-j+1)
+while(k < fft3_size-j+1)
   {
   basebraw_fir[basebraw_fir_pts]=basebraw_fir[k];
   k++;
@@ -1610,6 +1664,7 @@ memset(&basebraw_fir[k],0,(fft3_size-k)*sizeof(float));
 t1=1.e-8*basebcarr_fir[fft3_size/2];
 k=0;
 while(fabs(basebcarr_fir[k]) < t1 && k < fft3_size)k++;
+if(k < 1)k=1;
 j=k;
 basebcarr_fir_pts=0;
 while(k<fft3_size-j+1)
@@ -1706,6 +1761,7 @@ baseband_sampling_speed=timf3_sampling_speed;
 if((int)mix2.size != fft3_size ||
    (reinit_baseb && mouse_active_flag==0))
   {
+  baseband_prepare_rebuild();
   mix2.size=fft3_size;
   init_basebmem();
   if(kill_all_flag)return;
@@ -1930,9 +1986,10 @@ while(fabs(d_basebraw_fir[k]) < t1 && k < fft3_size)
   {
   k++;
   }
+if(k < 1)k=1;
 j=k;
 basebraw_fir_pts=0;
-while(k <= fft3_size-j+1)
+while(k < fft3_size-j+1)
   {
   d_basebraw_fir[basebraw_fir_pts]=d_basebraw_fir[k];
   k++;
@@ -1943,6 +2000,7 @@ memset(&d_basebraw_fir[k],0,(fft3_size-k)*sizeof(double));
 t1=1.e-9*d_basebcarr_fir[fft3_size/2];
 k=0;
 while(fabs(d_basebcarr_fir[k]) < t1 && k < fft3_size-1)k++;
+if(k < 1)k=1;
 j=k;
 d_basebcarr_fir_pts=0;
 while(k<fft3_size-j)
@@ -2733,7 +2791,7 @@ switch (mouse_active_flag-1)
   goto finish2;
 
   case BG_MIXER_MODE:
-  if(fft1_correlation_flag <= 1)
+  if(fft1_correlation_flag == 0)
     { 
     bg.mixer_mode++;
     if(bg.mixer_mode > 2)bg.mixer_mode=1;
@@ -2920,7 +2978,7 @@ switch (bfo_flag)
     if(bg_flatpoints < 1)bg_flatpoints=1;
     bg.filter_flat=bg_hz_per_pixel*bg_flatpoints;
     pause_thread(THREAD_SCREEN);
-    if(fft1_correlation_flag < 1)
+    if(fft1_correlation_flag <= 1)
       {
       make_bg_filter(); 
       }
@@ -2941,7 +2999,7 @@ switch (bfo_flag)
     if(bg_curvpoints < 0)bg_curvpoints=0;
     bg.filter_curv=bg_hz_per_pixel*10*bg_curvpoints;
     pause_thread(THREAD_SCREEN);
-    if(fft1_correlation_flag < 1)
+    if(fft1_correlation_flag <= 1)
       {
       make_bg_filter(); 
       }
@@ -3059,6 +3117,7 @@ mouse_active_flag=1;
 void init_baseband_sizes(void)
 {
 int i, bcha, coh, twop, dela;
+baseband_prepare_rebuild();
 if(use_bfo == 0)
   {
 // Make sure delay is zero in AM and FM.
@@ -3196,14 +3255,10 @@ if( baseb_channels != 1 ||
     rx_daout_channels != 2 ||
     bg_delay != 0 ||
     bg_twopol != 0)bg_ch2_phase=0;
-if(bg_ch2_phase == 0)
-  {
-  da_ch2_sign=1;
-  }
-else
-  {
-  da_ch2_sign=0;
-  }
+// The button has two states, + and -. Minus inverts the second output
+// channel (as -1 in 5.03). 0 would select the 90 degree shifted
+// output of the old c state, which in AM is the same audio as channel 1.
+da_ch2_sign=bg_ch2_phase == 0 ? 1 : -1;
 i=bg_ch2_phase;              //bit 9
 i=(i<<1)+bg_twopol;          //bit 8
 i=(i<<1)+bg_delay;           //bit 7
@@ -3212,6 +3267,9 @@ i=(i<<2)+bg_expand;          //bits 2 and 3
 i=(i<<1)+rx_daout_channels-1;   //bit 1
 i=(i<<1)+rx_daout_bytes-1;      //bit 0
 current_output_mode=i;
+// Even a parameter change that needs no allocation must resume through
+// the common reset; no producer may observe partially updated dimensions.
+baseb_reset_counter++;
 }
 
 void show_bg_maxamp(void)
@@ -4309,7 +4367,7 @@ if(errcnt < 2)
      bg.agc_hang > 9
      )goto bg_default;
   }
-if(fft1_correlation_flag > 1)bg.mixer_mode=2;     
+if(fft1_correlation_flag != 0)bg.mixer_mode=2;     
 bg_no_of_notches=0;
 bg_current_notch=0;
 new_bg_agc_flag=bg.agc_flag;

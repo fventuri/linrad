@@ -12,6 +12,13 @@
 
 #define STDERR stderr
 
+double lir_monotonic_time(void);
+void lir_fatal_error(int code);
+void pa_rxda_block(void);
+void pa_rxda_unblock(void);
+void net_baseband_block(void);
+void net_baseband_unblock(void);
+
 #define INITIAL_SKIP_FLAG_MAX 25
 
 #define CPU_INTEL 0

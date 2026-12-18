@@ -666,6 +666,58 @@ while(!kill_all_flag &&
   }
 }  
 
+// NETWORK_SEND also reads allocations owned by the narrowband thread.
+// Register before checking the gate; closed readers do not touch baseband.
+static volatile int32_t net_baseband_blocked = 1;
+static volatile int32_t net_baseband_readers = 0;
+
+static void net_baseband_reader_count(int32_t step)
+{
+int32_t old;
+do {
+  old=lir_interlocked_compare_exchange(&net_baseband_readers,0,0);
+  } while(lir_interlocked_compare_exchange(&net_baseband_readers,
+                                         old,old+step) != old);
+}
+
+static int net_baseband_enter(void)
+{
+net_baseband_reader_count(1);
+if(lir_interlocked_compare_exchange(&net_baseband_blocked,0,0))
+  {
+  net_baseband_reader_count(-1);
+  return FALSE;
+  }
+return TRUE;
+}
+
+void net_baseband_block(void)
+{
+double deadline;
+lir_interlocked_compare_exchange(&net_baseband_blocked,0,1);
+deadline=lir_monotonic_time()+2.;
+while(lir_interlocked_compare_exchange(&net_baseband_readers,0,0) != 0)
+  {
+  if(lir_monotonic_time() >= deadline)
+    {
+    if(lir_interlocked_compare_exchange(&net_baseband_readers,0,0) == 0)break;
+    lir_fatal_error(2700);
+    }
+  lir_sleep(1000);
+  }
+}
+
+void net_baseband_unblock(void)
+{
+// Discard any partial packet from the previous baseband generation.
+// Packet sequence numbers continue; pointer zero marks the new block.
+netsend_ptr_baseb=0;
+netsend_ptr_basebraw=0;
+next_blkptr_baseb=0;
+next_blkptr_basebraw=0;
+lir_interlocked_compare_exchange(&net_baseband_blocked,1,0);
+}
+
 void do_network_send(int timf1p_pn)
 {
 char *charbuf;
@@ -825,12 +877,15 @@ if( (ui.network_flag&NET_RXOUT_FFT1) != 0)
       }
     }  
   }
+if(net_baseband_enter())
+  {
 if( (ui.network_flag&NET_RXOUT_BASEB) != 0)
   {
   net_rxdata_baseb.time=rx_read_time;
   net_rxdata_baseb.passband_center=0;
   net_rxdata_baseb.passband_direction=1;
-  while( ((basebnet_pa-basebnet_px+basebnet_size)&basebnet_mask) > 
+  while(lir_interlocked_compare_exchange(&net_baseband_blocked,0,0) == 0 &&
+         ((basebnet_pa-basebnet_px+basebnet_size)&basebnet_mask) >
                                                     basebnet_block_bytes+32)
 // The baseband signal is timed to fit a loudspeaker output so
 // it should already be evenly distributed in time. 
@@ -866,7 +921,8 @@ if( (ui.network_flag&NET_RXOUT_BASEBRAW) != 0)
   net_rxdata_basebraw.time=rx_read_time;
   net_rxdata_basebraw.passband_center=0.001*hwfreq;
   net_rxdata_basebraw.passband_direction=basebraw_passband_direction;
-  while( ((basebrawnet_pa-basebrawnet_px+basebrawnet_size)&basebrawnet_mask) > 
+  while(lir_interlocked_compare_exchange(&net_baseband_blocked,0,0) == 0 &&
+         ((basebrawnet_pa-basebrawnet_px+basebrawnet_size)&basebrawnet_mask) >
                                                 basebrawnet_block_bytes+32)
     {
     j=0;
@@ -912,6 +968,8 @@ if( (ui.network_flag & NET_RX_INPUT) == 0)
         }
       }  
     }
+  }
+  net_baseband_reader_count(-1);
   }
 if(genparm[SECOND_FFT_ENABLE] != 0)
   {

@@ -168,7 +168,7 @@ void chk_send(int fd, char *buf, int len, struct sockaddr *to,
 #if(OSNUM == OSNUM_WINDOWS)
 int ierr;       
 #endif
-double dt1;
+double dt1, deadline;
 char s[80];
 int kk, net_written;
 float t1;
@@ -195,8 +195,8 @@ else
   kk=net_written;
   }
 t1=0.1F/snd[RXAD].interrupt_rate;  
-dt1=current_time()-netstart_time+4*t1;
-while(dt1 > 0)
+deadline=lir_monotonic_time()+4*t1;
+while(lir_monotonic_time() < deadline)
   {
 // sleep in time chunks that are at least half the time to fill
 // our A/D input buffer.
@@ -221,7 +221,6 @@ while(dt1 > 0)
     kk+=net_written;
     }
   if(kk == len)goto success;  
-  dt1=current_time()-netstart_time+4*t1;
   }
 #if DUMPFILE == TRUE
 DEB" short network write %d (%d)",kk, len);
@@ -657,6 +656,28 @@ if(k>0)
 
 
 
+// Header of the last packet read by lir_netread_rxin(), NULL if none.
+static NET_RX_STRUCT *net_rx_hdr;
+
+// Use the frequency and direction of the last packet read. Called only
+// for a packet whose data is used.
+static void net_rx_use_header(void)
+{
+NET_RX_STRUCT *msg;
+msg=net_rx_hdr;
+net_rx_hdr=NULL;
+if(msg == NULL)return;
+if(fg.passband_center != msg[0].passband_center ||
+   fg.passband_direction != msg[0].passband_direction ||
+   fft1_direction != fg.passband_direction)
+  {
+  fg.passband_center = msg[0].passband_center;
+  fg.passband_direction = msg[0].passband_direction;
+  fft1_direction=fg.passband_direction;
+  check_filtercorr_direction();
+  }
+}
+
 void lir_netread_rxin(void *buf)
 {
 NET_RX_STRUCT *msg; 
@@ -665,6 +686,7 @@ fd_set testfds;
 struct timeval timeout;
 int nbytes;
 msg=(NET_RX_STRUCT*)buf;
+net_rx_hdr=NULL;
 while( !kill_all_flag )
   {
   testfds=rx_input_fds;
@@ -682,21 +704,102 @@ while( !kill_all_flag )
                                       nbytes,(int)sizeof(NET_RX_STRUCT));
         lir_text(0,10,s);
         lir_text(0,11,"Incompatible Linrad version?");
+// Never pass an incomplete datagram on. The rest of the buffer
+// would still hold the payload of the previous packet.
+        if(nbytes < 0)lir_sleep(10000);
+        continue;
         }
       if(calibrate_flag)return;
-      if(fg.passband_center != msg[0].passband_center ||
-         fg.passband_direction != msg[0].passband_direction ||
-         fft1_direction != fg.passband_direction)
-        {
-        fg.passband_center = msg[0].passband_center;
-        fg.passband_direction = msg[0].passband_direction;
-        fft1_direction=fg.passband_direction;
-        check_filtercorr_direction();
-        }        
+// The frequency and direction in the header are used only when the
+// caller uses the data of this packet (net_rx_use_header()): a late,
+// duplicated or damaged packet must not change the receiver.
+      net_rx_hdr=msg;
       return;
       }  
     }
   }  
+}
+
+// Check of a packet that does not continue the data stream as expected.
+// The sender puts in ptr the position, in units of the receiver's
+// block, where the packet data starts (TIMF2: where it ends, which
+// works the same way) and every packet advances ptr by exactly
+// pkt_units modulo block_units. When n packets are lost, the gap
+// is therefore n*pkt_units and the new ptr must equal
+// (pos+n*pkt_units)%block_units.
+// NETPKT_FILL: write *fill units of zeroes, then the packet at ptr.
+//   Normally *fill is the lost data. If too much is lost, or ptr does
+//   not match, *fill only reaches ptr in this or the next block. Data
+//   already in the block is never overwritten and no old data is left.
+// NETPKT_DROP: late or duplicated packet, or ptr out of range or not
+//   aligned. Skip it. A valid ptr that does not match is a resync point.
+// Block numbers are 16 bits: a number up to half the range behind the
+// expected one is a late or duplicated packet and is dropped. When
+// at least NETPKT_RESTART_RUN packets in a row, more than
+// NETPKT_LATE_WINDOW behind, have consecutive numbers and this series
+// has lasted NETPKT_RESTART_TIME seconds without a packet of the current
+// stream, the sender has started again and the stream resyncs there.
+// Consecutive numbers alone are not enough: a delayed copy of an old
+// series has them too, but it comes in the middle of the current stream,
+// whose next packet ends the series. Stale packets are dropped.
+#define NETPKT_FILL 0
+#define NETPKT_DROP 1
+#define NETPKT_LATE_WINDOW 64
+#define NETPKT_RESTART_RUN 8
+#define NETPKT_RESTART_TIME 0.5
+
+static int net_rx_behind_run;
+static int net_rx_behind_no;
+static int net_rx_behind_expected;
+static double net_rx_behind_time;
+
+static int net_rx_bad_ptr(int ptr, int block_units, int align)
+{
+if(ptr < 0 || ptr >= block_units || ptr%align != 0)return TRUE;
+return FALSE;
+}
+
+static int net_rx_check_packet(int expected_no, int block_no, int pos,
+                             int ptr, int pkt_units, int block_units,
+                             int align, int max_fill, int *fill)
+{
+int n;
+*fill=0;
+if(net_rx_bad_ptr(ptr, block_units, align))return NETPKT_DROP;
+n=(block_no-expected_no)&0xffff;
+if(n >= 0x8000)
+  {
+  if(n >= 0x10000-NETPKT_LATE_WINDOW)return NETPKT_DROP;
+  if(net_rx_behind_run > 0 && expected_no == net_rx_behind_expected &&
+                         block_no == ((net_rx_behind_no+1)&0xffff))
+    {
+    net_rx_behind_run++;
+    }
+  else
+    {
+    net_rx_behind_run=1;
+    net_rx_behind_expected=expected_no;
+    net_rx_behind_time=current_time();
+    }
+  net_rx_behind_no=block_no;
+  if(net_rx_behind_run < NETPKT_RESTART_RUN ||
+     current_time()-net_rx_behind_time < NETPKT_RESTART_TIME)return NETPKT_DROP;
+// The sender started again: resync at this packet.
+  net_rx_behind_run=0;
+  *fill=(ptr-pos+block_units)%block_units;
+  return NETPKT_FILL;
+  }
+net_rx_behind_run=0;
+if(n > 0 && n*pkt_units < max_fill && 
+                            (pos+n*pkt_units)%block_units == ptr)
+  {
+  *fill=n*pkt_units;
+  }
+else
+  {
+  *fill=(ptr-pos+block_units)%block_units;
+  }
+return NETPKT_FILL;
 }
 
 void thread_rx_fft1_netinput(void)
@@ -720,6 +823,22 @@ lir_netread_rxin(&net_rxdata_fft1);
 if(kill_all_flag) goto fft1net_rxin_error_exit;
 netrd_fft1_ib=0;
 block_cnt=net_rxdata_fft1.block_no;
+// Start where the sender is in its transform, so that the first transform
+// is not shifted. With a bad position skip the packet, the next one sets it.
+if(net_rx_bad_ptr(net_rxdata_fft1.ptr, fft1_block*(int)sizeof(float),
+                                                    (int)sizeof(float)))
+  {
+  netrd_fft1_ia=NET_MULTICAST_PAYLOAD/sizeof(float);
+  }
+else
+  {
+  while(netrd_fft1_ib < net_rxdata_fft1.ptr/(int)sizeof(float))
+    {
+    fft1_float[fft1_pa+netrd_fft1_ib]=0;
+    netrd_fft1_ib++;
+    }
+  }
+if(netrd_fft1_ia == 0)net_rx_use_header();
 #include "timing_setup.c"
 t1=(float)ui.rx_ad_speed*2*(float)sizeof(float)
                           /(NET_MULTICAST_PAYLOAD*(1-fft1_interleave_ratio));
@@ -743,30 +862,26 @@ readfft1:;
   lir_netread_rxin(&net_rxdata_fft1);
   if(kill_all_flag) goto fft1net_rxin_error_exit;
   block_cnt++;
-  k=net_rxdata_fft1.ptr/(int)(sizeof(float));
-  if( block_cnt != net_rxdata_fft1.block_no || netrd_fft1_ib!=k)
+  k=netrd_fft1_ib*(int)sizeof(float);
+  if( block_cnt != net_rxdata_fft1.block_no || net_rxdata_fft1.ptr != k)
     {
 // The block number (or data pointer) is incorrect. Some data is lost!!
     net_input_error();
-    i=net_rxdata_fft1.block_no-block_cnt;
-    i=(i+0x10000)&0xffff;
-    i*=NET_MULTICAST_PAYLOAD/(int)sizeof(float);
-    i+=k-netrd_fft1_ib;
-    if(i>0 && i<2*fft1_block)
+// Positions are checked in bytes. The gap i is in bytes.
+    if(net_rx_check_packet(block_cnt, net_rxdata_fft1.block_no, k,
+                   net_rxdata_fft1.ptr, NET_MULTICAST_PAYLOAD,
+                   fft1_block*(int)sizeof(float), (int)sizeof(float),
+                   2*fft1_block*(int)sizeof(float), &i) == NETPKT_FILL)
       {
 // We have lost less than two transforms.
-// Fill in zeroes and update pointers. The user may not notice.....      
+// Fill in zeroes and update pointers. The user may not notice.....
+// (After a larger loss the zeroes only reach the new position.)
+      i/=(int)sizeof(float);
       while(i>0)
         {
         i--;
         fft1_float[fft1_pa+netrd_fft1_ib  ]=0;
         netrd_fft1_ib++;
-        netrd_fft1_ia++;
-        if(netrd_fft1_ia>=NET_MULTICAST_PAYLOAD/sizeof(float))
-          {
-          netrd_fft1_ia=0;
-          block_cnt++;
-          }
         if(netrd_fft1_ib >= fft1_block)
           {
           netrd_fft1_ib=0;
@@ -776,13 +891,16 @@ readfft1:;
           lir_set_event(EVENT_TIMF1);
           }
         }
+      block_cnt=net_rxdata_fft1.block_no;
       }
     else
       {  
-      block_cnt=net_rxdata_fft1.block_no;
-      netrd_fft1_ib=net_rxdata_fft1.ptr/(int)sizeof(float);
+// Late, duplicated or damaged packet. Skip it.
+      block_cnt--;
+      netrd_fft1_ia=NET_MULTICAST_PAYLOAD/sizeof(float);
       }
     }
+  if(netrd_fft1_ia == 0)net_rx_use_header();
   goto readfft1;
 new_transform:;
   netrd_fft1_ib=0;
@@ -832,6 +950,13 @@ switch(ui.network_flag&NET_RX_INPUT)
   netrd_ib=net_rxdata_16.ptr;
   netrd_ia=0;
   block_cnt=net_rxdata_16.block_no;
+  if(net_rx_bad_ptr(netrd_ib, snd[RXAD].block_bytes, 2))
+    {
+// Never index with an unchecked position. Skip this packet,
+// the next one will set the position.
+    netrd_ib=0;
+    netrd_ia=NET_MULTICAST_PAYLOAD;
+    }
   break;
   
   case NET_RXIN_RAW18:
@@ -839,6 +964,13 @@ switch(ui.network_flag&NET_RX_INPUT)
   netrd_ib=net_rxdata_18.ptr;
   netrd_ia=0;
   block_cnt=net_rxdata_18.block_no;
+  if(net_rx_bad_ptr(netrd_ib, save_rw_bytes, 2))
+    {
+// Never index with an unchecked position. Skip this packet,
+// the next one will set the position.
+    netrd_ib=0;
+    netrd_ia=NET_MULTICAST_PAYLOAD;
+    }
   break;
   
   case NET_RXIN_BASEBRAW:
@@ -847,20 +979,35 @@ switch(ui.network_flag&NET_RX_INPUT)
   netrd_ib=net_rxdata_24.ptr;
   netrd_ia=0;
   block_cnt=net_rxdata_24.block_no;
+  if(net_rx_bad_ptr(netrd_ib, snd[RXAD].block_bytes, 4))
+    {
+// Never index with an unchecked position. Skip this packet,
+// the next one will set the position.
+    netrd_ib=0;
+    netrd_ia=NET_MULTICAST_PAYLOAD;
+    }
   break;
   
   case NET_RXIN_TIMF2:
-  lir_netread_rxin(&net_rxdata_16);
+// The data format (float or 16 bit) is set by the first packet with a
+// valid position: a damaged packet must not set it for the session.
+  do
+    {
+    lir_netread_rxin(&net_rxdata_16);
+    if(kill_all_flag) goto rawnet_rxin_error_exit;
+    use_float=(net_rxdata_16.userx_no < 0);
+    } while(net_rx_bad_ptr(net_rxdata_16.ptr, snd[RXAD].block_bytes,
+                                                     use_float ? 4 : 2));
   netrd_ib=net_rxdata_16.ptr;
   netrd_ia=0;
   block_cnt=net_rxdata_16.block_no;
-  if(net_rxdata_16.userx_no < 0)use_float=TRUE;
   break;
   
   default:
   lirerr(285613);
   goto rawnet_rxin_error_exit;
   }
+if(netrd_ia == 0)net_rx_use_header();
 #include "timing_setup.c"
 t1=((float)ui.rx_ad_speed*2.F*(float)sizeof(float))
                 /(float)NET_MULTICAST_PAYLOAD*
@@ -896,39 +1043,36 @@ read16:;
       {
 // The block number (or data pointer) is incorrect. Some data is lost!!
       net_input_error();
-      i=net_rxdata_16.block_no-block_cnt;
-      i=(i+0x10000)&0xffff;
-      i*=NET_MULTICAST_PAYLOAD;
-      i+=net_rxdata_16.ptr-netrd_ib;
-      if(i>0 && i < 2*fft1_blockbytes)
+      if(net_rx_check_packet(block_cnt, net_rxdata_16.block_no, netrd_ib,
+                   net_rxdata_16.ptr, NET_MULTICAST_PAYLOAD,
+                   snd[RXAD].block_bytes, 2,
+                   2*fft1_blockbytes, &i) == NETPKT_FILL)
         {
 // We have lost less than two transforms.
 // Fill in zeroes and update pointers. The user will not notice.....      
-        while( i>0)
+// (After a larger loss the zeroes only reach the new position.)
+        while(i > 0)
           {
-          i--;
           rxin_char[netrd_ib  ]=0;
           rxin_char[netrd_ib+1]=0;
           netrd_ib+=2;
-          netrd_ia+=2;
-          if(netrd_ia>=NET_MULTICAST_PAYLOAD)
-            {
-            netrd_ia=0;
-            block_cnt++;
-            }
+          i-=2;
           if(netrd_ib >= snd[RXAD].block_bytes)
             {
             netrd_ib=0;
             finish_rx_read();
             }
           }
+        block_cnt=net_rxdata_16.block_no;
         }  
       else
         {
-        block_cnt=net_rxdata_16.block_no;
-        netrd_ib=net_rxdata_16.ptr;
+// Late, duplicated or damaged packet. Skip it.
+        block_cnt--;
+        netrd_ia=NET_MULTICAST_PAYLOAD;
         }
       }
+    if(netrd_ia == 0)net_rx_use_header();
     goto read16;
 read16x:;    
     netrd_ib=0;
@@ -953,26 +1097,20 @@ read18:;
 // The block number (or data pointer) is incorrect. Some data is lost!!
       {
       net_input_error();
-      i=net_rxdata_18.block_no-block_cnt;
-      i=(i+0x10000)&0xffff;
-      i*=NET_MULTICAST_PAYLOAD;
-      i+=net_rxdata_18.ptr-netrd_ib;
-      if(i>0 && i < 2*fft1_blockbytes*18/32)
+      if(net_rx_check_packet(block_cnt, net_rxdata_18.block_no, netrd_ib,
+                   net_rxdata_18.ptr, NET_MULTICAST_PAYLOAD,
+                   save_rw_bytes, 2,
+                   2*fft1_blockbytes*18/32, &i) == NETPKT_FILL)
         {
 // We have lost less than two transforms.
 // Fill in zeroes and update pointers. The user will not notice.....      
-        while( i > 0)
+// (After a larger loss the zeroes only reach the new position.)
+        while(i > 0)
           {
-          i--;
           rawsave_tmp[netrd_ib  ]=0;
           rawsave_tmp[netrd_ib+1]=0;
           netrd_ib+=2;
-          netrd_ia+=2;
-          if(netrd_ia>=NET_MULTICAST_PAYLOAD)
-            {
-            netrd_ia=0;
-            block_cnt++;
-            }
+          i-=2;
           if(netrd_ib >= save_rw_bytes)
             {
             netrd_ib=0;
@@ -980,13 +1118,16 @@ read18:;
             finish_rx_read();
             }
           }
+        block_cnt=net_rxdata_18.block_no;
         }  
       else
         {
-        block_cnt=net_rxdata_18.block_no;
-        netrd_ib=net_rxdata_18.ptr;
+// Late, duplicated or damaged packet. Skip it.
+        block_cnt--;
+        netrd_ia=NET_MULTICAST_PAYLOAD;
         }
       }
+    if(netrd_ia == 0)net_rx_use_header();
     goto read18;
 new_blk_18:;
     netrd_ib=0;
@@ -1015,40 +1156,39 @@ read24:;
       {
 // The block number (or data pointer) is incorrect. Some data is lost!!
       net_input_error();
-      i=net_rxdata_24.block_no-block_cnt;
-      i=(i+0x10000)&0xffff;
-      i*=NET_MULTICAST_PAYLOAD;
-      i+=net_rxdata_24.ptr-netrd_ib;
-      if(i>0 && i < 2*fft1_blockbytes)
+// Positions are in bytes of 4-byte samples, 3 bytes per sample are sent.
+      if(net_rx_check_packet(block_cnt, net_rxdata_24.block_no, netrd_ib,
+                   net_rxdata_24.ptr, (NET_MULTICAST_PAYLOAD/3)*4,
+                   snd[RXAD].block_bytes, 4,
+                   2*fft1_blockbytes, &i) == NETPKT_FILL)
         {
 // We have lost less than two transforms.
 // Fill in zeroes and update pointers. The user will not notice.....      
-        while( i>0 )  
+// (After a larger loss the zeroes only reach the new position.)
+        while(i > 0)
           {
           rxin_char[netrd_ib  ]=0;
           rxin_char[netrd_ib+1]=0;
           rxin_char[netrd_ib+2]=0;
           rxin_char[netrd_ib+3]=0;
           netrd_ib+=4;
-          netrd_ia+=3;
-          if(netrd_ia>=NET_MULTICAST_PAYLOAD)
-            {
-            netrd_ia=0;
-            block_cnt++;
-            }
+          i-=4;
           if(netrd_ib >= snd[RXAD].block_bytes)
             {
             netrd_ib=0;
             finish_rx_read();
             }
           }
+        block_cnt=net_rxdata_24.block_no;
         }
       else
         {
-        block_cnt=net_rxdata_24.block_no;
-        netrd_ib=net_rxdata_24.ptr;
+// Late, duplicated or damaged packet. Skip it.
+        block_cnt--;
+        netrd_ia=NET_MULTICAST_PAYLOAD;
         }
       }
+    if(netrd_ia == 0)net_rx_use_header();
     goto read24;
 new_blk_24:;
     netrd_ib=0;
@@ -1075,39 +1215,36 @@ readfloat:;
       {
 // The block number (or data pointer) is incorrect. Some data is lost!!
       net_input_error();
-      i=net_rxdata_16.block_no-block_cnt;
-      i=(i+0x10000)&0xffff;
-      i*=NET_MULTICAST_PAYLOAD;
-      i+=net_rxdata_16.ptr-netrd_ib;
-      if(i>0 && i < 2*fft1_blockbytes)
+// Float data goes to rxin_int, 4 bytes per value.
+      if(net_rx_check_packet(block_cnt, net_rxdata_16.block_no, netrd_ib,
+                   net_rxdata_16.ptr, NET_MULTICAST_PAYLOAD,
+                   snd[RXAD].block_bytes, 4,
+                   2*fft1_blockbytes, &i) == NETPKT_FILL)
         {
 // We have lost less than two transforms.
 // Fill in zeroes and update pointers. The user will not notice.....      
-        while( i>0)
+// (After a larger loss the zeroes only reach the new position.)
+        while(i > 0)
           {
-          i--;
-          rawsave_tmp[netrd_ib  ]=0;
-          rawsave_tmp[netrd_ib+1]=0;
-          netrd_ib+=2;
-          netrd_ia+=2;
-          if(netrd_ia>=NET_MULTICAST_PAYLOAD)
-            {
-            netrd_ia=0;
-            block_cnt++;
-            }
+          rxin_int[netrd_ib/4]=0;
+          netrd_ib+=4;
+          i-=4;
           if(netrd_ib >= snd[RXAD].block_bytes)
             {
             netrd_ib=0;
             finish_rx_read();
             }
           }
+        block_cnt=net_rxdata_16.block_no;
         }  
       else
         {
-        block_cnt=net_rxdata_16.block_no;
-        netrd_ib=net_rxdata_16.ptr;
+// Late, duplicated or damaged packet. Skip it.
+        block_cnt--;
+        netrd_ia=NET_MULTICAST_PAYLOAD;
         }
       }
+    if(netrd_ia == 0)net_rx_use_header();
     goto readfloat;
 readfloatx:;    
     netrd_ib=0;

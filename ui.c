@@ -24,6 +24,7 @@
 #include "osnum.h"
 #include "globdef.h"
 #include <ctype.h>
+#include <time.h>
 #include "uidef.h"
 #include "screendef.h"
 #include "vernr.h"
@@ -43,6 +44,11 @@
 #if(OSNUM == OSNUM_LINUX)
 #include <pthread.h>
 #include <semaphore.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #if HAVE_OSS == 1
   #if OSSD == 1
   #include <sys/soundcard.h>
@@ -626,27 +632,123 @@ if(i > 500)abort();
 goto zz;
 }
 
+// Only used when continued execution could reuse memory still in use.
+// Do not call GUI, stdio, cleanup, or atexit handlers: the failed worker
+// may hold their locks. The operating system reclaims the whole process.
+void lir_fatal_error(int code)
+{
+// Do not use application/stdio locks on the emergency path.
+#if OSNUM == OSNUM_LINUX
+char msg[80]="<11>linrad: emergency stop, code ";
+char digits[10];
+unsigned int value;
+int fd, n, len, i;
+ssize_t written;
+struct stat st;
+struct sockaddr_un addr;
+len=(int)sizeof("<11>linrad: emergency stop, code ")-1;
+value=(unsigned int)code;
+if(code < 0)
+  {
+  msg[len++]='-';
+  value=0U-value;
+  }
+n=0;
+do {
+  digits[n++]=(char)('0'+value%10);
+  value/=10;
+  } while(value != 0);
+for(i=n-1;i>=0;i--)msg[len++]=digits[i];
+msg[len++]='\n';
+// Open a separate description of a pipe/terminal: never change inherited
+// flags, and never write a regular file on the emergency path.
+if(fstat(STDERR_FILENO,&st) == 0 && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode)))
+  {
+  fd=open("/proc/self/fd/2",O_WRONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC);
+  if(fd != -1)
+    {
+    written=write(fd,msg+4,(size_t)(len-4));
+    (void)written;
+    close(fd);
+    }
+  }
+// The local syslog receiver owns any disk IO. A missing/full receiver
+// must not delay termination. No libc syslog/stdio locks are used.
+fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+if(fd != -1)
+  {
+  memset(&addr,0,sizeof(addr));
+  addr.sun_family=AF_UNIX;
+  memcpy(addr.sun_path,"/dev/log",sizeof("/dev/log"));
+  written=sendto(fd,msg,(size_t)len,MSG_DONTWAIT|MSG_NOSIGNAL,
+                (struct sockaddr *)&addr,sizeof(addr));
+  (void)written;
+  close(fd);
+  }
+#endif
+#if OSNUM == OSNUM_WINDOWS
+// Keep the full Windows exit status; do not run DLL detach callbacks.
+// The current-process pseudo handle has PROCESS_TERMINATE access.
+TerminateProcess(GetCurrentProcess(),code == 0 ? EXIT_FAILURE : (UINT)code);
+// Defensive fallback if the OS rejects termination.
+ExitProcess(code == 0 ? EXIT_FAILURE : (UINT)code);
+#else
+_Exit(code == 0 ? EXIT_FAILURE : ((code & 255) == 0 ? 1 : (code & 255)));
+#endif
+}
+
+double lir_monotonic_time(void)
+{
+#if OSNUM != OSNUM_WINDOWS
+struct timespec ts;
+if(clock_gettime(CLOCK_MONOTONIC,&ts) != 0)lir_fatal_error(10002);
+return (double)ts.tv_sec + 1e-9*(double)ts.tv_nsec;
+#else
+LARGE_INTEGER counter,frequency;
+if(!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency) ||
+   frequency.QuadPart <= 0)lir_fatal_error(10002);
+return (double)counter.QuadPart/(double)frequency.QuadPart;
+#endif
+}
+
 void pause_thread(int no)
 {
 int i;
+double deadline;
 lir_sched_yield();
 if( thread_command_flag[no]==THRFLAG_NOT_ACTIVE ||
-    thread_status_flag[no]==THRFLAG_RETURNED || kill_all_flag)return;
+    thread_status_flag[no]==THRFLAG_RETURNED)return;
+if(kill_all_flag)lir_fatal_error(884321);
 i=0;
 if(thread_command_flag[no]==THRFLAG_IDLE)
   {
   while(i<100 && thread_command_flag[no] == THRFLAG_IDLE)
     {
     lir_sleep(5000); 
-    if(kill_all_flag)return;
+    if(kill_all_flag)lir_fatal_error(884321);
     i++;
     }
   if(i >= 100)
     {
-    lirerr(1224);
-    return;
+    lir_fatal_error(1224);
     }
   }
+// A thread resumed just before may still be on its way out of its idle
+// wait: its THRFLAG_IDLE is then the one from the previous pause and would
+// be taken as the answer to this one. Wait (at most about 3 s) until it has
+// left idle; the screen may wait for EVENT_SCREEN there, so wake it.
+deadline=lir_monotonic_time()+3.;
+while(thread_command_flag[no] == THRFLAG_ACTIVE &&
+      thread_status_flag[no] == THRFLAG_IDLE && !kill_all_flag &&
+      lir_monotonic_time() < deadline)
+  {
+  if(no == THREAD_SCREEN)awake_screen();
+  lir_sleep(3000);
+  i++;
+  }
+if(kill_all_flag ||
+   (thread_command_flag[no] == THRFLAG_ACTIVE &&
+    thread_status_flag[no] == THRFLAG_IDLE))lir_fatal_error(884321);
 thread_command_flag[no]=THRFLAG_IDLE;
 if(thread_status_flag[no] == THRFLAG_SEM_WAIT)
   {
@@ -666,7 +768,7 @@ for(i=0; i<4; i++)
   lir_sched_yield();
   if(thread_status_flag[no] == THRFLAG_IDLE)return;
   }
-i=0;  
+deadline=lir_monotonic_time()+3.;
 while(thread_status_flag[no] != THRFLAG_IDLE  && !kill_all_flag)
   {
   if( no==THREAD_SCREEN &&
@@ -676,12 +778,15 @@ while(thread_status_flag[no] != THRFLAG_IDLE  && !kill_all_flag)
     }
   lir_sleep(3000);
   i++;
-  if(i > 1000)
+  if(lir_monotonic_time() >= deadline)
     {
-    lirerr(884321);
-    return;
+// The thread may have answered during the last sleep (audit LSCA-12).
+    if(thread_status_flag[no] == THRFLAG_IDLE)return;
+    lir_fatal_error(884321);
     }
   }
+if(kill_all_flag && thread_status_flag[no] != THRFLAG_IDLE)
+  lir_fatal_error(884321);
 }
 
 void resume_thread(int no)

@@ -682,8 +682,8 @@ while(!kill_all_flag &&
     }
   lir_await_event(EVENT_HWARE1_RXREADY);
   if(kill_all_flag)goto airspyhf_error_exit;
-  while (!kill_all_flag && ((timf1p_pa-timf1p_sdr+timf1_bytes)&
-                                    timf1_bytemask)>snd[RXAD].block_bytes)
+  while (!kill_all_flag && ((timf1p_sdr-timf1p_pa+timf1_bytes)&
+                                    timf1_bytemask)>=snd[RXAD].block_bytes)
     {
 #include "input_speed.c"
     finish_rx_read();

@@ -35,6 +35,58 @@
 #include "options.h"
 #include "thrdef.h"
 
+
+/* COH mode-1 replay checkpoint, owned by the mix2 producer.
+   Positions count final baseband samples. No output pointers are changed. */
+static double coh_replay_state[8];
+static int coh_replay_valid, coh_replay_point, coh_replay_end;
+static int coh_replay_size, coh_replay_target, coh_replay_active;
+void coh_agc_replay_reset(void)
+{
+coh_replay_valid=0;
+}
+
+static int coh_agc_replay_begin(int pos, int end)
+{
+coh_replay_active=(rx_mode == MODE_AM && bg.mixer_mode == 1);
+if(coh_replay_active && coh_replay_valid &&
+   coh_replay_point == baseb_pb && coh_replay_end == baseb_pa &&
+   coh_replay_size == baseband_size)
+  {
+  rx_agc_fastsum1=coh_replay_state[0];
+  rx_agc_fastsum2=coh_replay_state[1];
+  rx_agc_factor1=coh_replay_state[2];
+  rx_agc_factor2=coh_replay_state[3];
+  rx_agc_sumpow1=coh_replay_state[4];
+  rx_agc_sumpow2=coh_replay_state[5];
+  rx_agc_sumpow3=coh_replay_state[6];
+  rx_agc_sumpow4=coh_replay_state[7];
+  /* Replay unchanged thresholds between pb and the reverse detector's stop
+     before replaying the changed tail, to reconstruct its entering state. */
+  pos=baseb_pb;
+  }
+coh_replay_valid=0;
+coh_replay_target=(end-(int)(20*cg_code_unit)+baseband_size)&baseband_mask;
+coh_replay_end=end;
+coh_replay_size=baseband_size;
+return pos;
+}
+
+static void coh_agc_replay_save(int pos)
+{
+if(!coh_replay_active || pos != coh_replay_target)return;
+coh_replay_state[0]=rx_agc_fastsum1;
+coh_replay_state[1]=rx_agc_fastsum2;
+coh_replay_state[2]=rx_agc_factor1;
+coh_replay_state[3]=rx_agc_factor2;
+coh_replay_state[4]=rx_agc_sumpow1;
+coh_replay_state[5]=rx_agc_sumpow2;
+coh_replay_state[6]=rx_agc_sumpow3;
+coh_replay_state[7]=rx_agc_sumpow4;
+coh_replay_point=pos;
+coh_replay_valid=1;
+}
+
 void detect_fm(void);
 float mix2_phase=0;      
 
@@ -75,8 +127,34 @@ if(thread_command_flag[THREAD_MIX2] == THRFLAG_IDLE)
 thread_status_flag[THREAD_MIX2]=THRFLAG_RETURNED;
 while(!kill_all_flag)
   {
-  if(thread_command_flag[THREAD_MIX2] == THRFLAG_KILL)return;
+// linrad_thread_stop_and_join() writes THRFLAG_NOT_ACTIVE once it sees
+// THRFLAG_RETURNED, maybe before this check.
+  if(thread_command_flag[THREAD_MIX2] == THRFLAG_KILL ||
+     thread_command_flag[THREAD_MIX2] == THRFLAG_NOT_ACTIVE)return;
   lir_sleep(1000);
+  }
+}
+
+/* H6b: smooth the phase of the selected signal at the same OLA seam.
+   Keep its original magnitude, including modulation; no persistent state. */
+static void coh_signal_phase_overlap(float *real, float *imag,
+                                    float new_real, float new_imag, double weight)
+{
+float sum_real=*real+new_real, sum_imag=*imag+new_imag;
+double power=(double)sum_real*sum_real+(double)sum_imag*sum_imag;
+double mixed_real=(1-weight)*(*real)+weight*new_real;
+double mixed_imag=(1-weight)*(*imag)+weight*new_imag;
+double mixed_power=mixed_real*mixed_real+mixed_imag*mixed_imag;
+if(mixed_power > 1.e-30 && mixed_power > 1.e-20*power)
+  {
+  double scale=sqrt(power/mixed_power);
+  *real=scale*mixed_real;
+  *imag=scale*mixed_imag;
+  }
+else
+  {
+  *real=sum_real;
+  *imag=sum_imag;
   }
 }
 
@@ -92,6 +170,7 @@ float ampfac,cg_mid;
 float big;
 int nn, mm;
 int pa, resamp;
+float pw1, pw2;
 #define NOISE_FILTERS 2
 #define NOISE_POINTS 5
 float noise[2*NOISE_FILTERS];
@@ -100,8 +179,14 @@ float r1,r2,c1,c2,c3;
 float noise_floor, a2, b2, re, im;
 float noi2, sina, a2s, b2s;
 float sellim_correction, fac;
+float sig_c1=pg.c1, sig_c2=pg.c2, sig_c3=pg.c3;
 double dr3, dt1, dt2, dt3, dt4, dr4;
+int mode2_fir_pts;
 resamp=fft3_size/mix2.size;
+// Mixer mode 2: the signal FIR and the carrier FIR of a baseband point are
+// centred on the same timf3 sample, set by the longer of the two FIRs.
+mode2_fir_pts=basebraw_fir_pts;
+if(basebcarr_fir_pts > mode2_fir_pts)mode2_fir_pts=basebcarr_fir_pts;
 noise_floor=0;
 sizhalf=mix2.size/2;
 if(sw_onechan)
@@ -167,8 +252,19 @@ if(sw_onechan)
       {
       for(i=0; i<sizhalf; i++)
         {
+        if(rx_mode == MODE_AM && bg.agc_flag == 2 && bg_twopol == 0 &&
+           fft1_correlation_flag < 2 && fm_pilot_size == 0)
+          {
+          double weight=sin(PI_L*i/mix2.size);
+          coh_signal_phase_overlap(&baseb_raw[2*baseb_pa+2*i],
+                                   &baseb_raw[2*baseb_pa+2*i+1],
+                                   mi2_tmp[2*i],mi2_tmp[2*i+1],weight*weight);
+          }
+        else
+          {
         baseb_raw[2*baseb_pa+2*i  ]+=mi2_tmp[2*i];     
         baseb_raw[2*baseb_pa+2*i+1]+=mi2_tmp[2*i+1];     
+          }
         }
       p0=(baseb_pa+sizhalf)&baseband_mask;
       for(i=0; i<(int)mix2.size; i++)
@@ -226,7 +322,7 @@ if(sw_onechan)
     p0=baseb_pa;
     for(k=1; k<=(int)mix2.new_points; k++)
       {
-      pa=(timf3_py+2*(1-basebraw_fir_pts+fft3_size-fft3_new_points+k*resamp)+
+      pa=(timf3_py+2*(1-mode2_fir_pts+fft3_size-fft3_new_points+k*resamp)+
                                                     timf3_size)&timf3_mask;
       mm=pa;
       t1=timf3_float[pa  ]*basebraw_fir[basebraw_fir_pts/2];
@@ -316,6 +412,9 @@ else
 // We fill mi2_tmp even when the filter and decimation will be
 // made in the time domain with a FIR filter in order to have
 // the polarization computed here by use of the fft3 spectrum.  
+  sig_c1=pg.c1;
+  sig_c2=pg.c2;
+  sig_c3=pg.c3;
   a2=0;
   b2=0;
   re=0;
@@ -558,8 +657,10 @@ good_poldata:;
 // Select mix2.size points centered at fft3_size/2, and move them 
 // to mi2_tmp while multiplying with a filter function that is 
 // bg.coh_factor times narrower than the baseband filter function
-// Just process the first polarization. 
-// The user is responsible for the polarization to be right!
+// Use the same polarization as the signal of this block (pg.c1, pg.c2,
+// pg.c3 saved in sig_c1..3 before adaptive polarization updated them), as
+// mixer mode 2 does, so that the carrier always belongs to the signal
+// that is demodulated.
   if(fm_pilot_size == 0)
     {    
     nn=2*(mix2.size-1);
@@ -586,13 +687,21 @@ good_poldata:;
       { 
       for(i=0; i<sizhalf; i++)
         {
-        carr_tmp[2*i  ]=fft3[p0+4*i  ]*bg_carrfilter[k+i];    
-        carr_tmp[2*i+1]=fft3[p0+4*i+1]*bg_carrfilter[k+i];   
+        t1=fft3[p0+4*i  ];
+        t2=fft3[p0+4*i+1];
+        t3=fft3[p0+4*i+2];
+        t4=fft3[p0+4*i+3];
+        carr_tmp[2*i  ]=(sig_c1*t1+sig_c2*t3+sig_c3*t4)*bg_carrfilter[k+i];
+        carr_tmp[2*i+1]=(sig_c1*t2+sig_c2*t4-sig_c3*t3)*bg_carrfilter[k+i];
         }
       for(i=0; i<sizhalf; i++)
         {
-        carr_tmp[nn-2*i  ]=fft3[p0-4*i-4]*bg_carrfilter[k-i-1];
-        carr_tmp[nn-2*i+1]=fft3[p0-4*i-3]*bg_carrfilter[k-i-1];    
+        t1=fft3[p0-4*i-4  ];
+        t2=fft3[p0-4*i-4+1];
+        t3=fft3[p0-4*i-4+2];
+        t4=fft3[p0-4*i-4+3];
+        carr_tmp[nn-2*i  ]=(sig_c1*t1+sig_c2*t3+sig_c3*t4)*bg_carrfilter[k-i-1];
+        carr_tmp[nn-2*i+1]=(sig_c1*t2+sig_c2*t4-sig_c3*t3)*bg_carrfilter[k-i-1];
         }
       }
     }
@@ -610,8 +719,19 @@ if(kill_all_flag || thread_command_flag[THREAD_MIX2]!=THRFLAG_ACTIVE)return;
       {
       for(i=0; i<sizhalf; i++)
         {
+        if(rx_mode == MODE_AM && bg.agc_flag == 2 && bg_twopol == 0 &&
+           fft1_correlation_flag < 2 && fm_pilot_size == 0)
+          {
+          double weight=sin(PI_L*i/mix2.size);
+          coh_signal_phase_overlap(&baseb_raw[2*baseb_pa+2*i],
+                                   &baseb_raw[2*baseb_pa+2*i+1],
+                                   mi2_tmp[4*i],mi2_tmp[4*i+1],weight*weight);
+          }
+        else
+          {
         baseb_raw[2*baseb_pa+2*i  ]+=mi2_tmp[4*i  ];     
         baseb_raw[2*baseb_pa+2*i+1]+=mi2_tmp[4*i+1];     
+          }
         baseb_raw_orthog[2*baseb_pa+2*i  ]+=mi2_tmp[4*i+2];     
         baseb_raw_orthog[2*baseb_pa+2*i+1]+=mi2_tmp[4*i+3];     
         }
@@ -688,10 +808,9 @@ if(kill_all_flag || thread_command_flag[THREAD_MIX2]!=THRFLAG_ACTIVE)return;
     if(fft1_correlation_flag <= 1)
       {
       p0=baseb_pa;
-      p0=(p0+1)&baseband_mask;
       for(k=1; k<=(int)mix2.new_points; k++)
         {
-        pa=(timf3_py+4*(1-basebraw_fir_pts+fft3_size-fft3_new_points+k*resamp)
+        pa=(timf3_py+4*(1-mode2_fir_pts+fft3_size-fft3_new_points+k*resamp)
                                                     +timf3_size)&timf3_mask;
         mm=pa;
         t1=timf3_float[pa  ]*basebraw_fir[basebraw_fir_pts/2];
@@ -836,10 +955,113 @@ if(fm_pilot_size == 0)
 // Compute baseb, the product of the carrier and the signal.
       if(genparm[THIRD_FFT_SINPOW] == 2)
         {
+        /* H6a: frame centers give an unbiased carrier phase for a tone.
+           Unwrap their separation along the existing H4 carrier phase.
+           Keep the raw tail and original OLA magnitude; no shared state. */
+        double carrier_phase_start=0, carrier_phase_step=0;
+        int carrier_phase_ok=0;
+        if(rx_mode == MODE_AM && bg.agc_flag == 2 && sizhalf >= 2)
+          {
+          double ar=baseb_carrier[2*baseb_pa];
+          double ai=baseb_carrier[2*baseb_pa+1];
+          double br=carr_tmp[2*sizhalf];
+          double bi=carr_tmp[2*sizhalf+1];
+          if(ar*ar+ai*ai > 1.e-30 && br*br+bi*bi > 1.e-30)
+            {
+            double delta=0, previous_real=ar, previous_imag=ai;
+            carrier_phase_start=atan2(ai,ar);
+            carrier_phase_ok=1;
+            for(j=1; j<=sizhalf; j++)
+              {
+              double real=br, imag=bi;
+              if(j < sizhalf)
+                {
+                double weight=sin(PI_L*j/mix2.size);
+                double old_real=baseb_carrier[2*baseb_pa+2*j];
+                double old_imag=baseb_carrier[2*baseb_pa+2*j+1];
+                double new_real=carr_tmp[2*j], new_imag=carr_tmp[2*j+1];
+                double reference=old_real*old_real+old_imag*old_imag+
+                                 new_real*new_real+new_imag*new_imag;
+                weight*=weight;
+                real=(1-weight)*old_real+weight*new_real;
+                imag=(1-weight)*old_imag+weight*new_imag;
+                if(!(real*real+imag*imag > 1.e-30 &&
+                     real*real+imag*imag > 1.e-20*reference))
+                  {
+                  carrier_phase_ok=0;
+                  break;
+                  }
+                }
+              delta+=atan2(previous_real*imag-previous_imag*real,
+                           previous_real*real+previous_imag*imag);
+              previous_real=real;
+              previous_imag=imag;
+              }
+            carrier_phase_step=delta/sizhalf;
+            if(carrier_phase_ok)
+              {
+              double lr=carr_tmp[2*(sizhalf-1)];
+              double li=carr_tmp[2*(sizhalf-1)+1];
+              double rr=carr_tmp[2*(sizhalf+1)];
+              double ri=carr_tmp[2*(sizhalf+1)+1];
+              if(lr*lr+li*li > 1.e-30 && rr*rr+ri*ri > 1.e-30)
+                {
+                double direct=atan2(ar*bi-ai*br,ar*br+ai*bi);
+                double gradient=0.5*atan2(lr*ri-li*rr,lr*rr+li*ri);
+                direct+=2*PI_L*floor((gradient*sizhalf-direct)/(2*PI_L)+0.5);
+                if(fabs(delta-direct) > PI_L)carrier_phase_ok=0;
+                }
+              else
+                {
+                carrier_phase_ok=0;
+                }
+              }
+            }
+          }
         for(i=0; i<sizhalf; i++)
           {
-          baseb_carrier[2*baseb_pa+2*i  ]+=carr_tmp[2*i  ];
-          baseb_carrier[2*baseb_pa+2*i+1]+=carr_tmp[2*i+1];
+          if(carrier_phase_ok)
+            {
+            double real=baseb_carrier[2*baseb_pa+2*i]+carr_tmp[2*i];
+            double imag=baseb_carrier[2*baseb_pa+2*i+1]+carr_tmp[2*i+1];
+            double magnitude=sqrt(real*real+imag*imag);
+            double phase=carrier_phase_start+i*carrier_phase_step;
+            baseb_carrier[2*baseb_pa+2*i]=magnitude*cos(phase);
+            baseb_carrier[2*baseb_pa+2*i+1]=magnitude*sin(phase);
+            }
+          else
+            {
+          /* H4: a narrow carrier filter spreads the IFFT window into
+             its ends. Crossfade their phase instead of abruptly replacing
+             nonzero ends every hop. Keep the original carrier magnitude. */
+          if(rx_mode == MODE_AM && bg.agc_flag == 2)
+            {
+            t1=baseb_carrier[2*baseb_pa+2*i];
+            t2=baseb_carrier[2*baseb_pa+2*i+1];
+            t3=t1+carr_tmp[2*i];
+            t4=t2+carr_tmp[2*i+1];
+            r1=sin(PI_L*i/mix2.size);
+            r1*=r1;
+            r2=1-r1;
+            t1=r2*t1+r1*carr_tmp[2*i];
+            t2=r2*t2+r1*carr_tmp[2*i+1];
+            pw1=t3*t3+t4*t4;
+            pw2=t1*t1+t2*t2;
+            if(pw2 > 1.e-30 && pw2 > 1.e-20*pw1)
+              {
+              r1=sqrt(pw1/pw2);
+              t3=r1*t1;
+              t4=r1*t2;
+              }
+            baseb_carrier[2*baseb_pa+2*i]=t3;
+            baseb_carrier[2*baseb_pa+2*i+1]=t4;
+            }
+          else
+            {
+            baseb_carrier[2*baseb_pa+2*i  ]+=carr_tmp[2*i  ];
+            baseb_carrier[2*baseb_pa+2*i+1]+=carr_tmp[2*i+1];
+            }
+            }
           }
         p0=(baseb_pa+sizhalf)&baseband_mask;        
         k=mix2.size;
@@ -902,7 +1124,7 @@ if(fm_pilot_size == 0)
       {
       for(k=1; k<=(int)mix2.new_points; k++)
         {
-        pa=(timf3_py+2*(1-basebcarr_fir_pts+fft3_size-fft3_new_points+k*resamp)+timf3_size)&timf3_mask;
+        pa=(timf3_py+2*(1-mode2_fir_pts+fft3_size-fft3_new_points+k*resamp)+timf3_size)&timf3_mask;
         mm=pa;
         t1=timf3_float[pa  ]*basebcarr_fir[basebcarr_fir_pts/2];
         t2=timf3_float[pa+1]*basebcarr_fir[basebcarr_fir_pts/2];
@@ -951,7 +1173,7 @@ if(fm_pilot_size == 0)
         {  
         for(k=1; k<=(int)mix2.new_points; k++)
           {
-          pa=(timf3_py+4*(1-basebcarr_fir_pts+fft3_size-fft3_new_points+k*resamp)+timf3_size)&timf3_mask;
+          pa=(timf3_py+4*(1-mode2_fir_pts+fft3_size-fft3_new_points+k*resamp)+timf3_size)&timf3_mask;
           mm=pa;
           t1=timf3_float[pa  ]*basebcarr_fir[basebcarr_fir_pts/2];
           t2=timf3_float[pa+1]*basebcarr_fir[basebcarr_fir_pts/2];
@@ -1534,10 +1756,20 @@ while(k!=0 && ia!=ic)
     }
   if(bg.agc_flag == 2)
     {
-    t2*=cg_decay_factor;
-    if(t2 < baseb[2*ia]*baseb[2*ia])
+// Same powers as the forward follower: with two polarizations channel 1
+// total power and the orthogonal channel, otherwise the I and Q parts.
+    pw1=baseb[2*ia]*baseb[2*ia];
+    pw2=baseb[2*ia+1]*baseb[2*ia+1];
+    if(bg_twopol != 0)
       {
-      t2=baseb[2*ia]*baseb[2*ia];
+      pw1=baseb_totpwr[ia];
+      pw2=baseb_raw_orthog[2*ia  ]*baseb_raw_orthog[2*ia  ]+
+          baseb_raw_orthog[2*ia+1]*baseb_raw_orthog[2*ia+1];
+      }
+    t2*=cg_decay_factor;
+    if(t2 < pw1)
+      {
+      t2=pw1;
       }
     t1=t2;
     if(t1<baseb_upthreshold[2*ia])
@@ -1550,9 +1782,9 @@ while(k!=0 && ia!=ic)
       }
     baseb_threshold[2*ia]=0.25*t1;
     t5*=cg_decay_factor;
-    if(t5 < baseb[2*ia+1]*baseb[2*ia+1])
+    if(t5 < pw2)
       {
-      t5=baseb[2*ia+1]*baseb[2*ia+1];
+      t5=pw2;
       }
     t1=t5;
     if(t1<baseb_upthreshold[2*ia+1])
@@ -1611,6 +1843,8 @@ if(bg.agc_flag == 1)
       latest_hold_pos1++;
       if(latest_hold_pos1 > bg_agc_hang_pts)
         {
+        latest_hold_max1=t1;
+        latest_hold_pos1=0;
         j=ia;
         for(k=0; k<bg_agc_hang_pts; k++)
           {
@@ -1636,6 +1870,7 @@ if(bg.agc_flag == 1)
   }
 if(bg.agc_flag == 2)
   {
+  ia=coh_agc_replay_begin(ia,last_point);
   latest_hold_pos1=0;
   latest_hold_max1=0;
   latest_hold_pos2=0;
@@ -1660,6 +1895,7 @@ if(bg.agc_flag == 2)
     }     
   while(ia != last_point)
     {
+    coh_agc_replay_save(ia);
     t1=baseb_threshold[2*ia];
     t2=baseb_threshold[2*ia+1];
     rx_agc_fastsum1=rx_agc_fast_factor1*rx_agc_fastsum1+
@@ -1675,7 +1911,7 @@ if(bg.agc_flag == 2)
     rx_agc_sumpow2=agc_attack_factor1*rx_agc_sumpow2+
                                  agc_attack_factor2*rx_agc_sumpow1;
     rx_agc_sumpow4=agc_attack_factor1*rx_agc_sumpow4+
-                                 agc_attack_factor2*rx_agc_sumpow2;
+                                 agc_attack_factor2*rx_agc_sumpow3;
     if(rx_agc_sumpow2 >rx_agc_fastsum1)rx_agc_sumpow2=rx_agc_fastsum1;
     if(rx_agc_sumpow4 >rx_agc_fastsum2)rx_agc_sumpow4=rx_agc_fastsum2;
     rx_agc_factor1*=agc_release_factor;
@@ -1694,6 +1930,8 @@ if(bg.agc_flag == 2)
     baseb_agc_det[2*ia+1]=t2;
     if(bg.agc_hang != 0)
       {
+      latest_hold_pos1++;
+      latest_hold_pos2++;
       if(t1 > latest_hold_max1)
         {
         latest_hold_max1=t1;
@@ -1704,10 +1942,10 @@ if(bg.agc_flag == 2)
         latest_hold_max2=t2;
         latest_hold_pos2=0;
         }
-      latest_hold_pos1++;
-      latest_hold_pos2++;
       if(latest_hold_pos1 > bg_agc_hang_pts)
         {
+        latest_hold_max1=t1;
+        latest_hold_pos1=0;
         j=ia;
         for(k=0; k<bg_agc_hang_pts; k++)
           {
@@ -1715,12 +1953,14 @@ if(bg.agc_flag == 2)
           if(latest_hold_max1<baseb_agc_det[2*j])
             {
             latest_hold_max1=baseb_agc_det[2*j];
-            latest_hold_pos1=k;
+            latest_hold_pos1=k+1;
             }
           }
         }
       if(latest_hold_pos2 > bg_agc_hang_pts)
         {
+        latest_hold_max2=t2;
+        latest_hold_pos2=0;
         j=ia;
         for(k=0; k<bg_agc_hang_pts; k++)
           {
@@ -1728,7 +1968,7 @@ if(bg.agc_flag == 2)
           if(latest_hold_max2<baseb_agc_det[2*j+1])
             {
             latest_hold_max2=baseb_agc_det[2*j+1];
-            latest_hold_pos2=k;
+            latest_hold_pos2=k+1;
             }
           }
         }
@@ -1750,6 +1990,11 @@ if(bg.agc_flag == 2)
     baseb_agc_level[2*ia+1]=sqrt(t2);
     ia=(ia+1)&baseband_mask;
     }
+  coh_agc_replay_save(last_point);
+  }
+else
+  {
+  coh_agc_replay_reset();
   }
 // Put whatever output the operator asked for in baseb_out    
 p0=baseb_pa;

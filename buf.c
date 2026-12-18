@@ -2104,6 +2104,8 @@ memcheck(22,blankermem,&blanker_handle);
 
 void free_buffers(void)
 {
+pa_rxda_block();
+net_baseband_block();
 if(!kill_all_flag)
   {
   if(fft1_handle != NULL)memcheck(99,fft1mem,&fft1_handle);

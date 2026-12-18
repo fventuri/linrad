@@ -384,8 +384,10 @@ for(event_no=0; event_no<MAX_PGBUTT; event_no++)
     return;
     }
   }	
-leftpressed=BUTTON_IDLE;
-mouse_active_flag=0;
+// Not button or border.
+// Do nothing.
+current_mouse_activity=mouse_nothing;
+mouse_active_flag=1;
 }
 
 void make_pol_graph(int clear_old)
